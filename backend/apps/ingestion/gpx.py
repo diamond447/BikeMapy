@@ -292,7 +292,16 @@ class _GuardedHttpClient:
                         f"GPX response exceeds the {self.max_bytes}-byte limit"
                     )
                 chunks.append(chunk)
-            headers = response.headers.copy()
+            # iter_bytes() already decoded the body; with Content-Encoding kept, httpx
+            # would decode it again and fail on every compressed response.
+            headers = httpx.Headers(
+                [
+                    (name, value)
+                    for name, value in response.headers.multi_items()
+                    if name.lower()
+                    not in {"content-encoding", "content-length", "transfer-encoding"}
+                ]
+            )
             location = headers.get("location")
             if location and response.status_code in _REDIRECT_STATUS_CODES:
                 # Mapy.com answers some short links with a path-only Location

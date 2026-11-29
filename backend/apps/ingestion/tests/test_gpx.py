@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gzip
 from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -418,6 +419,22 @@ def test_guarded_client_keeps_an_absolute_redirect_and_ignores_location_elsewher
         )
         assert guarded.get("https://mapy.com/s/12Llo").headers["location"] == "/somewhere"
     guarded.close()
+
+
+def test_guarded_client_returns_a_compressed_response_decoded_once() -> None:
+    gpx = b'<?xml version="1.0"?><gpx version="1.1"></gpx>'
+    headers = {"content-type": "application/gpx+xml", "content-encoding": "gzip"}
+    compressed = httpx.Response(200, headers=headers, content=gzip.compress(gpx))
+    guarded = _GuardedHttpClient(timeout=1, max_bytes=10_000)
+    with (
+        patch("apps.ingestion.gpx._public_addresses", return_value=("77.75.77.222",)),
+        patch.object(httpx.HTTPTransport, "handle_request", return_value=compressed),
+    ):
+        response = guarded.get("https://mapy.com/s/12Llo")
+    guarded.close()
+    assert response.content == gpx
+    assert "content-encoding" not in response.headers
+    assert response.headers["content-type"] == "application/gpx+xml"
 
 
 def test_pinned_transport_uses_distinct_pools_for_logical_hosts_sharing_ip() -> None:
