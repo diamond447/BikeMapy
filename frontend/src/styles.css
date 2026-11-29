@@ -2676,3 +2676,11 @@ h1 {
     padding-top: 0;
   }
 }
+
+/* Footer links and the language switch are at least 24 px tall (WCAG 2.5.8 target size). */
+.app-footer a,
+.app-footer button {
+  align-items: center;
+  display: inline-flex;
+  min-height: 24px;
+}
