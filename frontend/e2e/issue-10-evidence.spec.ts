@@ -134,7 +134,8 @@ test('captures the desktop map-first discovery state with overlap controls', asy
   const map = page.locator('.map-canvas')
   const box = await map.boundingBox()
   if (!box) throw new Error('Map canvas is not measurable')
-  await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2)
+  // A few pixels off the overlapping lines still selects them (the hit area around routes).
+  await page.mouse.click(box.x + box.width / 2 + 6, box.y + box.height / 2 + 6)
   await expect(page.getByText('1 / 2')).toBeVisible()
   const initialTitle = await page.locator('.route-detail h2').textContent()
   expect(['South Moravia ridge ride', 'Brno reservoir ridge ride']).toContain(initialTitle)
