@@ -152,8 +152,9 @@ export function useMapStage({
             type: 'geojson',
             data: { type: 'FeatureCollection', features: [] },
           })
-          // Zoomed out, every route is a thin translucent line: where many overlap the
-          // map darkens, which shows the busy areas without heatmap cells.
+          // Every route is a solid line with a light casing that keeps neighbours apart.
+          // Lines are widest zoomed out, where a thin line would vanish into the map, and
+          // narrow as the map zooms in and the base map needs the room.
           mapInstance.addLayer({
             id: 'browse-routes-halo',
             type: 'line',
@@ -161,8 +162,8 @@ export function useMapStage({
             layout: { 'line-join': 'round', 'line-cap': 'round' },
             paint: {
               'line-color': '#fff8e6',
-              'line-width': ['interpolate', ['linear'], ['zoom'], 6, 2.6, 9, 3.6, 14, 5.8],
-              'line-opacity': ['interpolate', ['linear'], ['zoom'], 6, 0.3, 10, 0.5],
+              'line-width': ['interpolate', ['linear'], ['zoom'], 5, 7.5, 8, 6.5, 11, 5, 14, 6],
+              'line-opacity': 0.9,
             },
           })
           mapInstance.addLayer({
@@ -174,8 +175,8 @@ export function useMapStage({
               // Dark blue stands out on the green and beige OSM map and stays apart
               // from the red selected route and the yellow hover.
               'line-color': '#1f3a93',
-              'line-width': ['interpolate', ['linear'], ['zoom'], 6, 1.1, 9, 1.8, 14, 3.4],
-              'line-opacity': ['interpolate', ['linear'], ['zoom'], 6, 0.5, 9, 0.75, 12, 0.85],
+              'line-width': ['interpolate', ['linear'], ['zoom'], 5, 4.5, 8, 4, 11, 2.8, 14, 3.6],
+              'line-opacity': 0.95,
             },
           })
           mapInstance.addLayer({
@@ -185,7 +186,8 @@ export function useMapStage({
             filter: ['==', ['get', 'routeId'], ''],
             paint: {
               'line-color': '#e4d866',
-              'line-width': ['interpolate', ['linear'], ['zoom'], 7, 4, 14, 7],
+              // Wider than any route line at every zoom, so the hover always shows.
+              'line-width': ['interpolate', ['linear'], ['zoom'], 5, 7, 8, 6.5, 11, 5.5, 14, 7],
               'line-opacity': 0.9,
             },
           })
