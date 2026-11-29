@@ -2,6 +2,7 @@
 
 import os
 from collections.abc import Iterable
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from time import perf_counter
@@ -626,3 +627,14 @@ def test_route_list_bbox_filter_runs_before_pagination(public_route: Route) -> N
     excluded = client.get("/api/v1/routes/?page_size=100&west=17&south=49.1&east=17.2&north=49.3")
     assert excluded.status_code == 200
     assert excluded.json()["count"] == 0
+
+
+def test_year_filter_matches_the_year_a_source_post_was_published(public_route: Route) -> None:
+    ForumPost.objects.filter(source_links__source__route=public_route).update(
+        posted_at=datetime(2023, 7, 13, 9, 29, tzinfo=UTC)
+    )
+    client = Client()
+    assert client.get("/api/v1/routes/?year=2023").json()["count"] == 1
+    assert client.get("/api/v1/routes/?year=2019").json()["count"] == 0
+    assert client.get("/api/v1/routes/?year=last").status_code == 400
+    assert client.get("/api/v1/routes/?year=1800").status_code == 400

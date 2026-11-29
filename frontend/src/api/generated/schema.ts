@@ -368,6 +368,8 @@ export interface operations {
         source_status?: string
         south?: number
         west?: number
+        /** @description Year a source post was published. */
+        year?: number
       }
       header?: never
       path?: never
@@ -547,6 +549,8 @@ export interface operations {
         search?: string
         south: number
         west: number
+        /** @description Year a source post was published. */
+        year?: number
         zoom: number
       }
       header?: never

@@ -34,17 +34,17 @@ to the original discussion.
 
 <p align="center">
   <a href="https://bikemapy.cz/?lat=49.19&lng=16.62&z=9.6">
-    <img src="docs/screenshots/map-desktop.jpg" alt="BikeMapy on desktop: 340 routes around Brno over the OpenStreetMap map, with the route list in the sidebar" width="100%">
+    <img src="docs/screenshots/map-desktop.jpg" alt="BikeMapy on desktop: routes around Brno as bold blue lines over the OpenStreetMap map, with search, filter chips and the route list in the sidebar" width="100%">
   </a>
 </p>
 
 <table>
   <tr>
     <td width="68%" valign="top">
-      <img src="docs/screenshots/route-detail-desktop.jpg" alt="Route detail: a 95 km loop in Česká Kanada with distance, climb, elevation profile, its BikeForum source and a GPX download">
+      <img src="docs/screenshots/route-detail-desktop.jpg" alt="Route detail: a 95 km loop in Česká Kanada in red with direction arrows, start and finish markers, distance and climb tiles, an elevation profile, a GPX download and its Bike-Forum source">
     </td>
     <td width="32%" valign="top">
-      <img src="docs/screenshots/map-mobile.jpg" alt="BikeMapy on a phone: routes around Brno with the route list collapsed">
+      <img src="docs/screenshots/map-mobile.jpg" alt="BikeMapy on a phone: search and filters float over the map, the route list sits in a sheet at the bottom">
     </td>
   </tr>
   <tr>
@@ -58,8 +58,8 @@ to the original discussion.
 | | |
 |---|---|
 | 🗺️ **Map first** | MapLibre map over the OpenStreetMap standard map, with signed cycle routes from Waymarked Trails. Every route as a bold line with a light casing, readable even with the whole country in view. |
-| 🔎 **Search and filter** | Search by place, author or route, filter by distance and climb, and share any view: the state lives in the URL. |
-| 🧭 **Route detail** | Distance, ascent, elevation profile, loop or point-to-point, GPX download and the forum posts the route came from. |
+| 🔎 **Search and filter** | Search by place, author or route, filter by distance, climb, author and year, and share any view: the state lives in the URL. |
+| 🧭 **Route detail** | Direction arrows, start and finish on the map, distance and climb, an elevation profile that points to the spot on the map, GPX download and the forum posts the route came from. |
 | 🕸️ **Forum crawler** | A resumable, rate-limited crawler for Bike-Forum.cz that follows threads moved to MTBIKER and reads every Mapy link. It respects robots.txt. |
 | 📥 **GPX import** | Short links are resolved and exported to GPX through a guarded client: HTTPS Mapy hosts and public addresses only. |
 | 🧬 **Catalogue** | Immutable route versions, source provenance, duplicate and variant detection, and an audited moderation history. |

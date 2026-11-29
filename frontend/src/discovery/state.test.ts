@@ -45,6 +45,7 @@ describe('discovery URL state', () => {
       {
         search: 'forest',
         author: '',
+        year: '',
         category: '',
         min_distance_m: '',
         max_distance_m: '',

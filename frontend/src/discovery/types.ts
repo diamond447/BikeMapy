@@ -11,6 +11,7 @@ export type Geometry = NonNullable<SpatialRoute['geometry']>
 export type Filters = {
   search: string
   author: string
+  year: string
   category: string
   min_distance_m: string
   max_distance_m: string

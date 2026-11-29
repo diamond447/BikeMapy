@@ -3,7 +3,7 @@ import type { GeoJSONSource, Map as MapLibreMap } from 'maplibre-gl'
 import { MAP_PROVIDER } from '../mapProvider'
 import { loadMapLibre } from '../mapLibreLoader'
 import { setMapLibreWorker } from '../maplibreWorker'
-import { geometryBounds } from './geometry'
+import { geometryBounds, pointAlong, routeEnds } from './geometry'
 import type { Geometry, ViewState, SpatialRoute, ViewportResponse } from './types'
 import type { Copy } from '../i18n/types'
 
@@ -13,6 +13,73 @@ const HEAT_SOURCE = 'browse-heatmap'
 const HIT_RADIUS = 8
 const HIT_RADIUS_TOUCH = 12
 const SELECTED_SOURCE = 'selected-route'
+const ENDS_SOURCE = 'selected-route-ends'
+const CURSOR_SOURCE = 'profile-cursor'
+const SELECTED_RED = '#d34d32'
+
+/** Draws a small icon for the map; returns null where canvas is unavailable (tests). */
+function drawIcon(size: number, draw: (context: CanvasRenderingContext2D) => void) {
+  const ratio = 2
+  const canvas = document.createElement('canvas')
+  canvas.width = size * ratio
+  canvas.height = size * ratio
+  const context = canvas.getContext?.('2d')
+  if (!context) return null
+  context.scale(ratio, ratio)
+  draw(context)
+  return { image: context.getImageData(0, 0, size * ratio, size * ratio), pixelRatio: ratio }
+}
+
+function addRouteIcons(map: MapLibreMap) {
+  if (typeof map.addImage !== 'function') return
+  // A white chevron pointing along the line (east), rotated by the symbol layer.
+  const arrow = drawIcon(12, (context) => {
+    context.strokeStyle = '#ffffff'
+    context.lineWidth = 2.6
+    context.lineCap = 'round'
+    context.lineJoin = 'round'
+    context.beginPath()
+    context.moveTo(3.5, 2.5)
+    context.lineTo(8.5, 6)
+    context.lineTo(3.5, 9.5)
+    context.stroke()
+  })
+  // The finish: a chequered disc with a white rim.
+  const finish = drawIcon(26, (context) => {
+    context.fillStyle = '#ffffff'
+    context.beginPath()
+    context.arc(13, 13, 12.5, 0, Math.PI * 2)
+    context.fill()
+    context.save()
+    context.beginPath()
+    context.arc(13, 13, 10, 0, Math.PI * 2)
+    context.clip()
+    context.fillStyle = '#1d1f23'
+    for (let row = 0; row < 4; row += 1)
+      for (let column = 0; column < 4; column += 1)
+        if ((row + column) % 2 === 0) context.fillRect(3 + column * 5, 3 + row * 5, 5, 5)
+    context.restore()
+    context.strokeStyle = 'rgba(0, 0, 0, 0.35)'
+    context.lineWidth = 1
+    context.beginPath()
+    context.arc(13, 13, 12.5, 0, Math.PI * 2)
+    context.stroke()
+  })
+  // The start: a green disc with a white rim.
+  const start = drawIcon(24, (context) => {
+    context.fillStyle = '#ffffff'
+    context.beginPath()
+    context.arc(12, 12, 11.5, 0, Math.PI * 2)
+    context.fill()
+    context.fillStyle = '#2e9d4a'
+    context.beginPath()
+    context.arc(12, 12, 8.5, 0, Math.PI * 2)
+    context.fill()
+  })
+  if (arrow) map.addImage('route-arrow', arrow.image, { pixelRatio: arrow.pixelRatio })
+  if (start) map.addImage('route-start', start.image, { pixelRatio: start.pixelRatio })
+  if (finish) map.addImage('route-finish', finish.image, { pixelRatio: finish.pixelRatio })
+}
 
 type GeoJSONSourceData = Exclude<Parameters<GeoJSONSource['setData']>[0], string>
 type GeoJSONFeature = Extract<GeoJSONSourceData, { type: 'FeatureCollection' }>['features'][number]
@@ -32,6 +99,8 @@ type MapStageOptions = {
   mobilePanelHeight: number | null
   mobileDetailHeight: number | null
   mapRetry: number
+  /** Share (0–1) of the selected route under the elevation profile pointer. */
+  profileCursor: number | null
   copy: Pick<Copy, 'mapStartError' | 'mapTilesError'>
   onViewChange: (view: ViewState) => void
   onRouteClick: (ids: string[]) => void
@@ -50,6 +119,7 @@ export function useMapStage({
   mobilePanelHeight,
   mobileDetailHeight,
   mapRetry,
+  profileCursor,
   copy,
   onViewChange,
   onRouteClick,
@@ -153,8 +223,9 @@ export function useMapStage({
             data: { type: 'FeatureCollection', features: [] },
           })
           // Every route is a solid line with a light casing that keeps neighbours apart.
-          // Lines are widest zoomed out, where a thin line would vanish into the map, and
-          // narrow as the map zooms in and the base map needs the room.
+          // Widest with the whole country in view, where a thin line would vanish; thinner
+          // further out, so a continent of routes does not merge into one smudge, and
+          // thinner zoomed in, where the base map needs the room.
           mapInstance.addLayer({
             id: 'browse-routes-halo',
             type: 'line',
@@ -162,7 +233,25 @@ export function useMapStage({
             layout: { 'line-join': 'round', 'line-cap': 'round' },
             paint: {
               'line-color': '#fff8e6',
-              'line-width': ['interpolate', ['linear'], ['zoom'], 5, 7.5, 8, 6.5, 11, 5, 14, 6],
+              'line-width': [
+                'interpolate',
+                ['linear'],
+                ['zoom'],
+                3,
+                3,
+                4,
+                4,
+                5,
+                5.5,
+                6.5,
+                7,
+                8,
+                6.5,
+                11,
+                5,
+                14,
+                6,
+              ],
               'line-opacity': 0.9,
             },
           })
@@ -175,7 +264,25 @@ export function useMapStage({
               // Dark blue stands out on the green and beige OSM map and stays apart
               // from the red selected route and the yellow hover.
               'line-color': '#1f3a93',
-              'line-width': ['interpolate', ['linear'], ['zoom'], 5, 4.5, 8, 4, 11, 2.8, 14, 3.6],
+              'line-width': [
+                'interpolate',
+                ['linear'],
+                ['zoom'],
+                3,
+                1.5,
+                4,
+                2.1,
+                5,
+                3.1,
+                6.5,
+                4.3,
+                8,
+                4,
+                11,
+                2.8,
+                14,
+                3.6,
+              ],
               'line-opacity': 0.95,
             },
           })
@@ -187,7 +294,23 @@ export function useMapStage({
             paint: {
               'line-color': '#e4d866',
               // Wider than any route line at every zoom, so the hover always shows.
-              'line-width': ['interpolate', ['linear'], ['zoom'], 5, 7, 8, 6.5, 11, 5.5, 14, 7],
+              'line-width': [
+                'interpolate',
+                ['linear'],
+                ['zoom'],
+                3,
+                4,
+                5,
+                5.5,
+                6.5,
+                7,
+                8,
+                6.5,
+                11,
+                5.5,
+                14,
+                7,
+              ],
               'line-opacity': 0.9,
             },
           })
@@ -199,17 +322,72 @@ export function useMapStage({
             id: 'selected-route-halo',
             type: 'line',
             source: SELECTED_SOURCE,
-            paint: { 'line-color': '#fff8e6', 'line-width': 9, 'line-opacity': 0.94 },
+            layout: { 'line-join': 'round', 'line-cap': 'round' },
+            paint: { 'line-color': '#ffffff', 'line-width': 13, 'line-opacity': 0.95 },
           })
+          // The selected route: solid red with white chevrons in the direction of travel.
           mapInstance.addLayer({
             id: 'selected-route-line',
             type: 'line',
             source: SELECTED_SOURCE,
+            layout: { 'line-join': 'round', 'line-cap': 'round' },
+            paint: { 'line-color': SELECTED_RED, 'line-width': 9, 'line-opacity': 1 },
+          })
+          addRouteIcons(mapInstance)
+          mapInstance.addLayer({
+            id: 'selected-route-arrows',
+            type: 'symbol',
+            source: SELECTED_SOURCE,
+            layout: {
+              'symbol-placement': 'line',
+              'symbol-spacing': 56,
+              'icon-image': 'route-arrow',
+              'icon-allow-overlap': true,
+              'icon-ignore-placement': true,
+              'icon-rotation-alignment': 'map',
+            },
+          })
+          mapInstance.addSource(ENDS_SOURCE, {
+            type: 'geojson',
+            data: { type: 'FeatureCollection', features: [] },
+          })
+          mapInstance.addLayer({
+            id: 'selected-route-start',
+            type: 'symbol',
+            source: ENDS_SOURCE,
+            filter: ['==', ['get', 'end'], 'start'],
+            layout: {
+              'icon-image': 'route-start',
+              'icon-allow-overlap': true,
+              'icon-ignore-placement': true,
+              'icon-offset': ['get', 'shift'],
+            },
+          })
+          mapInstance.addLayer({
+            id: 'selected-route-finish',
+            type: 'symbol',
+            source: ENDS_SOURCE,
+            filter: ['==', ['get', 'end'], 'finish'],
+            layout: {
+              'icon-image': 'route-finish',
+              'icon-allow-overlap': true,
+              'icon-ignore-placement': true,
+              'icon-offset': ['get', 'shift'],
+            },
+          })
+          mapInstance.addSource(CURSOR_SOURCE, {
+            type: 'geojson',
+            data: { type: 'FeatureCollection', features: [] },
+          })
+          mapInstance.addLayer({
+            id: 'profile-cursor',
+            type: 'circle',
+            source: CURSOR_SOURCE,
             paint: {
-              'line-color': '#d34d32',
-              'line-width': 5,
-              'line-opacity': 1,
-              'line-dasharray': [1.2, 0.8],
+              'circle-radius': 7,
+              'circle-color': SELECTED_RED,
+              'circle-stroke-color': '#ffffff',
+              'circle-stroke-width': 3,
             },
           })
           mapNode.current?.setAttribute('data-map-ready', 'true')
@@ -360,13 +538,31 @@ export function useMapStage({
         ? [{ type: 'Feature', properties: {}, geometry: asGeoJSONGeometry(selected.geometry) }]
         : [],
     })
+    const ends = routeEnds(selected?.geometry ?? null)
+    ;(map.getSource(ENDS_SOURCE) as GeoJSONSource | undefined)?.setData({
+      type: 'FeatureCollection',
+      features: ends
+        ? (['start', 'finish'] as const).map((end) => ({
+            type: 'Feature' as const,
+            // On a loop both ends meet: show the start and the finish side by side.
+            properties: {
+              end,
+              shift: ends.loop ? (end === 'start' ? [-12, 0] : [12, 0]) : [0, 0],
+            },
+            geometry: {
+              type: 'Point' as const,
+              coordinates: end === 'start' ? ends.start : ends.finish,
+            },
+          }))
+        : [],
+    })
     if (selected?.geometry) {
       const bounds = geometryBounds(selected.geometry)
       if (bounds) {
         const mobile = window.innerWidth <= 700
         const reducedMotion =
           window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false
-        const mobileSheetHeight = mobilePanelHeight ?? (panelOpen ? window.innerHeight * 0.67 : 42)
+        const mobileSheetHeight = mobilePanelHeight ?? (panelOpen ? window.innerHeight * 0.67 : 84)
         const mobileDetailOffset = mobileDetailHeight ?? 150
         const padding = mobile
           ? {
@@ -405,6 +601,19 @@ export function useMapStage({
     // mapNode is a stable DOM ref owned by the composition layer.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mapReady, mobileDetailHeight, mobilePanelHeight, panelOpen, selected])
+
+  useEffect(() => {
+    const map = mapRef.current
+    if (!map || !mapReady) return
+    const point =
+      profileCursor === null ? null : pointAlong(selected?.geometry ?? null, profileCursor)
+    ;(map.getSource(CURSOR_SOURCE) as GeoJSONSource | undefined)?.setData({
+      type: 'FeatureCollection',
+      features: point
+        ? [{ type: 'Feature', properties: {}, geometry: { type: 'Point', coordinates: point } }]
+        : [],
+    })
+  }, [mapReady, profileCursor, selected])
 
   return { mapRef, mapError: error, jumpTo }
 }
