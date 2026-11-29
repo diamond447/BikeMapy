@@ -203,7 +203,9 @@ describe('BikeMapy route discovery', () => {
 
   it('introduces the catalogue and exposes the map landmarks', () => {
     render(<App />)
-    expect(screen.getByRole('heading', { name: /find the ride/i })).toBeInTheDocument()
+    expect(
+      screen.getByRole('heading', { name: /routes in view|reading the archive/i }),
+    ).toBeInTheDocument()
     expect(screen.getByRole('region', { name: /route map/i })).toBeInTheDocument()
     expect(screen.getByRole('searchbox', { name: /search routes/i })).toBeInTheDocument()
   })
@@ -705,11 +707,11 @@ describe('BikeMapy route discovery', () => {
     fireEvent.change(screen.getByRole('searchbox', { name: /search routes/i }), {
       target: { value: 'ridge' },
     })
-    fireEvent.change(screen.getByLabelText('Distance from (m)'), {
-      target: { value: '1' },
+    fireEvent.change(screen.getByLabelText('Distance from (km)'), {
+      target: { value: '0.5' },
     })
-    fireEvent.change(screen.getByLabelText('Distance from (m)'), {
-      target: { value: '1000' },
+    fireEvent.change(screen.getByLabelText('Distance from (km)'), {
+      target: { value: '1' },
     })
 
     await waitFor(() => {
@@ -874,7 +876,7 @@ describe('BikeMapy route discovery', () => {
     window.history.pushState({}, '', '/?lng=18&lat=50&z=10')
     window.dispatchEvent(new PopStateEvent('popstate'))
     expect(MockMap.last?.jumpTo).toHaveBeenCalledWith({ center: [18, 50], zoom: 10 })
-    const viewportToggle = await screen.findByRole('checkbox', { name: /current viewport/i })
+    const viewportToggle = await screen.findByRole('checkbox', { name: /only in map view/i })
     await userEvent.click(viewportToggle)
     expect(window.location.search).toContain('inview=1')
   })
@@ -893,7 +895,7 @@ describe('BikeMapy route discovery', () => {
         }),
       ).toBe(true)
     })
-    await user.click(screen.getByRole('checkbox', { name: /current viewport/i }))
+    await user.click(screen.getByRole('checkbox', { name: /only in map view/i }))
     await waitFor(() => {
       expect(
         api.mock.calls.some((call) => {
@@ -1003,7 +1005,7 @@ describe('BikeMapy route discovery', () => {
     const sheetToggle = screen.getByRole('button', { name: /hide routes/i })
     expect(sheetToggle).toBeDisabled()
     const collapsedCall = MockMap.last?.fitBounds.mock.calls.at(-1)
-    expect(collapsedCall?.[1].padding.bottom).toBe(42 + 150 + 24)
+    expect(collapsedCall?.[1].padding.bottom).toBe(84 + 150 + 24)
     expect(80 + Number(collapsedCall?.[1].padding.bottom)).toBeLessThan(844)
 
     await user.click(screen.getByRole('button', { name: /close route details/i }))
@@ -1015,7 +1017,7 @@ describe('BikeMapy route discovery', () => {
     await waitFor(() => {
       const commonPhoneCall = MockMap.last?.fitBounds.mock.calls.at(-1)
       const bottom = Number(commonPhoneCall?.[1].padding.bottom)
-      expect(bottom).toBe(42 + 150 + 24)
+      expect(bottom).toBe(84 + 150 + 24)
       expect(80 + bottom).toBeLessThan(667)
     })
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: originalWidth })
@@ -1027,6 +1029,7 @@ describe('BikeMapy route discovery', () => {
       {
         search: 'river walk',
         author: '',
+        year: '',
         category: 'gravel',
         min_distance_m: '',
         max_distance_m: '',
@@ -1063,7 +1066,7 @@ describe('BikeMapy route discovery', () => {
     render(<App />)
     const card = await screen.findByRole('button', { name: /south ridge loop/i })
     await user.click(card)
-    await waitFor(() => expect(Object.keys(MockMap.last?.sources ?? {})).toHaveLength(3))
+    await waitFor(() => expect(Object.keys(MockMap.last?.sources ?? {})).toHaveLength(5))
     const map = MockMap.last!
     const secondId = secondRoute.id
     map.features = [{ properties: { routeId: route.id } }, { properties: { routeId: secondId } }]
@@ -1090,7 +1093,7 @@ describe('BikeMapy route discovery', () => {
     await user.click(card)
     expect(card).toHaveClass('is-selected')
     expect(card).toHaveAttribute('aria-current', 'true')
-    expect(card.querySelector('.route-card-marker')).toHaveTextContent('◆')
+    expect(card.querySelector('.route-card-strip')).toBeInTheDocument()
   })
 
   it('offers collapsed, half, and full mobile sheet positions', async () => {
@@ -1117,8 +1120,8 @@ describe('BikeMapy route discovery', () => {
     mockApi(true)
     const user = userEvent.setup()
     render(<App />)
-    await user.type(await screen.findByLabelText('Distance from (m)'), '1000')
-    await user.type(screen.getByLabelText('Distance to (m)'), '80000')
+    await user.type(await screen.findByLabelText('Distance from (km)'), '1')
+    await user.type(screen.getByLabelText('Distance to (km)'), '80')
     await user.type(screen.getByLabelText('Climb from (m)'), '100')
     await user.type(screen.getByLabelText('Climb to (m)'), '1000')
     expect(screen.queryByLabelText('Category')).not.toBeInTheDocument()
@@ -1168,9 +1171,9 @@ describe('BikeMapy route discovery', () => {
     const text = section?.textContent ?? ''
     expect(text.indexOf('South ridge loop')).toBeLessThan(text.indexOf('Distance'))
     expect(text.indexOf('Distance')).toBeLessThan(text.indexOf('Elevation profile'))
-    expect(text.indexOf('Elevation profile')).toBeLessThan(text.indexOf('BikeForum sources'))
-    expect(text.indexOf('BikeForum sources')).toBeLessThan(text.indexOf('Share route'))
-    expect(text.indexOf('Share route')).toBeLessThan(text.indexOf('Report a problem'))
+    expect(text.indexOf('Elevation profile')).toBeLessThan(text.indexOf('Share route'))
+    expect(text.indexOf('Share route')).toBeLessThan(text.indexOf('Source on Bike-Forum'))
+    expect(text.indexOf('Source on Bike-Forum')).toBeLessThan(text.indexOf('Report a problem'))
     // Kilometres, as in the route list, and a profile stretched to the full width.
     expect(text).toContain('42.0 km')
     expect(text).not.toContain('42000 m')
@@ -1190,7 +1193,7 @@ describe('BikeMapy route discovery', () => {
     expect(document.title).toContain('South ridge loop')
     await user.click(screen.getByRole('button', { name: /change language/i }))
     expect(document.documentElement.lang).toBe('cs')
-    expect(screen.getByRole('heading', { name: /najděte trasu/i })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: /trasy v okolí/i })).toBeInTheDocument()
     expect(localStorage.getItem('bikemapy:language')).toBe('cs')
   })
 
@@ -1200,7 +1203,7 @@ describe('BikeMapy route discovery', () => {
     const user = userEvent.setup()
     render(<App />)
     await user.click(await screen.findByRole('button', { name: /south ridge loop/i }))
-    await user.click(await screen.findByRole('button', { name: /copy permanent link/i }))
+    await user.click(await screen.findByRole('button', { name: /share route/i }))
     expect(await screen.findByText(/link copied|copy unavailable/i)).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: /report a problem/i }))
     expect(

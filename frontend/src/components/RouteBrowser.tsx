@@ -1,6 +1,7 @@
 import type { RefObject } from 'react'
 
-import { hasMetric } from './RouteDetailParts'
+import { formatKilometres, hasMetric, routeHeading } from './RouteDetailParts'
+import { RouteFilters } from './RouteFilters'
 import { SidebarFooter } from './SidebarFooter'
 import { interactionFromClick, type InteractionMode } from './interaction'
 import type { Filters, Route } from '../discovery/types'
@@ -94,17 +95,34 @@ export function RouteBrowser({ panelNode, copy, language, data, ui, actions }: R
         disabled={mobileSelectionActive}
         aria-expanded={panelOpen}
         aria-controls="route-browser"
+        aria-label={panelToggleLabel}
       >
-        {panelToggleLabel} <span aria-hidden="true">{panelOpen ? '−' : '+'}</span>
+        <span className="panel-toggle-strip" aria-hidden="true" />
+        <span className="panel-toggle-tab" aria-hidden="true">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none">
+            <path
+              d={panelOpen ? 'M15 5 8 12l7 7' : 'm9 5 7 7-7 7'}
+              stroke="currentColor"
+              strokeWidth="2.4"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
+        </span>
+        <span className="panel-toggle-handle" aria-hidden="true" />
       </button>
-      <div id="route-browser" className="panel-content">
-        <p className="eyebrow">{copy.atlasKicker}</p>
-        <div className="atlas-heading">
-          <h1>{copy.heading}</h1>
-          <p className="intro">{copy.intro}</p>
-        </div>
+      <h1 className="sr-only">{copy.heading}</h1>
+      <div className="panel-search">
         <label className="search-field">
-          <span aria-hidden="true">⌕</span>
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <circle cx="10.5" cy="10.5" r="6.5" stroke="currentColor" strokeWidth="2" />
+            <path
+              d="M15.5 15.5 21 21"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+            />
+          </svg>
           <span className="sr-only">{copy.searchRoutes}</span>
           <input
             type="search"
@@ -114,74 +132,29 @@ export function RouteBrowser({ panelNode, copy, language, data, ui, actions }: R
             placeholder={copy.searchPlaceholder}
           />
         </label>
-        <div className="filter-grid">
-          <label>
-            {copy.author}
-            <input
-              aria-label={copy.author}
-              value={filters.author}
-              onChange={(event) => onUpdateFilter('author', event.target.value)}
-              placeholder={copy.authorPlaceholder}
-            />
-          </label>
-          {categoriesEnabled && (
-            <label>
-              {copy.category}
-              <input
-                aria-label={copy.category}
-                value={filters.category}
-                onChange={(event) => onUpdateFilter('category', event.target.value)}
-                placeholder={copy.categoryPlaceholder}
-              />
-            </label>
-          )}
-          {(
-            [
-              ['min_distance_m', copy.distanceFrom],
-              ['max_distance_m', copy.distanceTo],
-              ['min_ascent_m', copy.climbFrom],
-              ['max_ascent_m', copy.climbTo],
-            ] as const
-          ).map(([key, label]) => (
-            <label key={key}>
-              {label}
-              <input
-                aria-label={label}
-                inputMode="numeric"
-                value={filters[key]}
-                onChange={(event) => onUpdateFilter(key, event.target.value)}
-              />
-            </label>
-          ))}
-        </div>
-        {!categoriesEnabled && (
-          <div className="category-toggle" role="group" aria-describedby="category-support-hint">
-            <label>
-              <input type="checkbox" disabled aria-label={copy.categoriesToggle} />
-              <span>{copy.categoriesToggle}</span>
-            </label>
-            <small id="category-support-hint">{copy.categoriesHint}</small>
-          </div>
+        <RouteFilters
+          copy={copy}
+          language={language}
+          filters={filters}
+          categoriesEnabled={categoriesEnabled}
+          viewportOnly={viewportOnly}
+          onUpdateFilter={onUpdateFilter}
+          onViewportOnlyChange={onViewportOnlyChange}
+        />
+        {viewportOnly && viewportMode === 'heatmap' && (
+          <small className="viewport-hint">{copy.viewportHint}</small>
         )}
+      </div>
+      <div id="route-browser" className="panel-content">
         <div className="results-heading">
-          <span>{loading ? copy.reading : error ? copy.unavailable : copy.resultHeading}</span>
-          <button
-            type="button"
-            onClick={onResetFilters}
-            disabled={!Object.values(filters).some(Boolean)}
-          >
-            {copy.clearFilters}
-          </button>
+          <h2>{loading ? copy.reading : error ? copy.unavailable : copy.resultHeading}</h2>
+          <span className="results-count">{!loading && !error && copy.routeCount(count)}</span>
+          {Object.values(filters).some(Boolean) && (
+            <button type="button" className="clear-filters" onClick={onResetFilters}>
+              {copy.clearFilters}
+            </button>
+          )}
         </div>
-        <label className="viewport-filter">
-          <input
-            type="checkbox"
-            checked={viewportOnly}
-            onChange={(event) => onViewportOnlyChange(event.target.checked)}
-          />
-          <span>{copy.currentViewport}</span>
-          {viewportOnly && viewportMode === 'heatmap' && <small>{copy.viewportHint}</small>}
-        </label>
         {error && (
           <div className="notice error-notice">
             <strong>{copy.lostConnection}</strong>
@@ -201,35 +174,39 @@ export function RouteBrowser({ panelNode, copy, language, data, ui, actions }: R
           </div>
         )}
         <nav className="route-list" aria-label={copy.routes} tabIndex={-1}>
-          {routes.map((route) => (
-            <button
-              key={route.id}
-              type="button"
-              className={`route-card ${route.id === selectedId ? 'is-selected' : ''} ${route.id === hoveredRouteId ? 'is-hovered' : ''}`}
-              aria-current={route.id === selectedId ? 'true' : undefined}
-              onMouseEnter={() => onHover(route.id)}
-              onMouseLeave={() => onHover(null)}
-              onFocus={() => onHover(route.id)}
-              onBlur={() => onHover(null)}
-              onClick={(event) => onSelectRoute(route.id, interactionFromClick(event.detail))}
-              data-route-id={route.id}
-            >
-              <span className="route-card-marker" aria-hidden="true">
-                {route.id === selectedId ? '◆' : '◇'}
-              </span>
-              <span className="route-card-title">{route.title}</span>
-              {(categoriesEnabled && route.categories[0]) || hasMetric(route.distance_m) ? (
-                <span className="route-card-meta">
-                  {categoriesEnabled && route.categories[0] && (
-                    <span>{route.categories[0].name}</span>
-                  )}
-                  {hasMetric(route.distance_m) && (
-                    <span>{(Number(route.distance_m) / 1000).toFixed(1)} km</span>
+          {routes.map((route) => {
+            const { name, byline } = routeHeading(route, language)
+            return (
+              <button
+                key={route.id}
+                type="button"
+                className={`route-card ${route.id === selectedId ? 'is-selected' : ''} ${route.id === hoveredRouteId ? 'is-hovered' : ''}`}
+                aria-current={route.id === selectedId ? 'true' : undefined}
+                onMouseEnter={() => onHover(route.id)}
+                onMouseLeave={() => onHover(null)}
+                onFocus={() => onHover(route.id)}
+                onBlur={() => onHover(null)}
+                onClick={(event) => onSelectRoute(route.id, interactionFromClick(event.detail))}
+                data-route-id={route.id}
+              >
+                <span className="route-card-strip" aria-hidden="true" />
+                <span className="route-card-body">
+                  <span className="route-card-title">{name}</span>
+                  {byline && <span className="route-card-byline">{byline}</span>}
+                  {(hasMetric(route.distance_m) || (categoriesEnabled && route.categories[0])) && (
+                    <span className="route-card-meta">
+                      {hasMetric(route.distance_m) && (
+                        <span>{formatKilometres(route.distance_m, language)}</span>
+                      )}
+                      {categoriesEnabled && route.categories[0] && (
+                        <span>{route.categories[0].name}</span>
+                      )}
+                    </span>
                   )}
                 </span>
-              ) : null}
-            </button>
-          ))}
+              </button>
+            )
+          })}
         </nav>
         {!loading && !error && routes.length > 0 && (
           <div className="route-pagination" aria-live="polite">

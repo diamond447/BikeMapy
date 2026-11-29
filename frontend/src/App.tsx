@@ -76,6 +76,7 @@ function App() {
   const [metadataRetryToken, setMetadataRetryToken] = useState(0)
   const [geometryRetryToken, setGeometryRetryToken] = useState(0)
   const [overlap, setOverlap] = useState<string[]>([])
+  const [profileCursor, setProfileCursor] = useState<number | null>(null)
   const isMobileViewport = typeof window !== 'undefined' && window.innerWidth <= 700
   const [panelOpen, setPanelOpen] = useState(!isMobileViewport)
   const [mobileSheetPosition, setMobileSheetPosition] = useState<'collapsed' | 'half' | 'full'>(
@@ -253,6 +254,7 @@ function App() {
     mobilePanelHeight,
     mobileDetailHeight,
     mapRetry,
+    profileCursor,
     copy,
     onViewChange: setView,
     onRouteClick: (ids) => {
@@ -406,7 +408,7 @@ function App() {
         {
           '--mobile-sheet-height':
             mobileSheetPosition === 'collapsed'
-              ? '42px'
+              ? '84px'
               : mobileSheetPosition === 'half'
                 ? '50vh'
                 : '82vh',
@@ -421,10 +423,8 @@ function App() {
       </a>
       <header className="topbar">
         <a className="wordmark" href="/" aria-label={copy.home}>
-          <span className="wordmark-mark" aria-hidden="true">
-            ↗
-          </span>
-          <span>BikeMapy</span>
+          <span className="wordmark-bike">Bike</span>
+          <span className="wordmark-mapy">Mapy</span>
         </a>
       </header>
       <MapStage
@@ -508,6 +508,7 @@ function App() {
               onOpenReport: report.openForm,
               onClose: (interaction) => selectRoute(null, true, interaction),
               onToggleLanguage: toggleLanguage,
+              onProfileHover: setProfileCursor,
             }}
           />
         )}

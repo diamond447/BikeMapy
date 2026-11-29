@@ -480,6 +480,7 @@ _NUMERIC_FILTER_NAMES = frozenset(
         "max_distance_m",
         "min_ascent_m",
         "max_ascent_m",
+        "year",
     }
 )
 

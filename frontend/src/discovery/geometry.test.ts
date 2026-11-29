@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { geometryBounds, geometryCoordinates } from './geometry'
+import { geometryBounds, geometryCoordinates, pointAlong, routeEnds } from './geometry'
 
 const geometry = {
   type: 'LineString' as const,
@@ -58,5 +58,32 @@ describe('route geometry helpers', () => {
       [16, 49],
     ])
     expect(geometryBounds({ type: 'LineString', coordinates: [] })).toBeNull()
+  })
+})
+
+describe('pointAlong and routeEnds', () => {
+  const line = {
+    type: 'LineString' as const,
+    coordinates: [
+      [16, 49],
+      [16, 49.1],
+      [16.1, 49.1],
+    ],
+  }
+
+  it('walks the route by distance', () => {
+    expect(pointAlong(line, 0)).toEqual([16, 49])
+    expect(pointAlong(line, 1)).toEqual([16.1, 49.1])
+    const middle = pointAlong(line, 0.3)!
+    expect(middle[0]).toBe(16)
+    expect(middle[1]).toBeGreaterThan(49)
+    expect(middle[1]).toBeLessThan(49.1)
+  })
+
+  it('reports the ends and spots a loop', () => {
+    expect(routeEnds(line)).toEqual({ start: [16, 49], finish: [16.1, 49.1], loop: false })
+    const loop = { ...line, coordinates: [...line.coordinates, [16.0001, 49]] }
+    expect(routeEnds(loop)?.loop).toBe(true)
+    expect(routeEnds(null)).toBeNull()
   })
 })

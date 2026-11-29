@@ -61,6 +61,7 @@ ROUTE_FILTER_PARAMETERS = [
         "search", OpenApiTypes.STR, description="Full-text route, place, or author search."
     ),
     OpenApiParameter("author", OpenApiTypes.STR),
+    OpenApiParameter("year", OpenApiTypes.INT, description="Year a source post was published."),
     OpenApiParameter("category", OpenApiTypes.STR, description="Category slug."),
     OpenApiParameter("loop_status", OpenApiTypes.STR),
     OpenApiParameter("source_status", OpenApiTypes.STR),
@@ -85,6 +86,7 @@ VIEWPORT_PARAMETERS = [
     OpenApiParameter("cell_limit", OpenApiTypes.INT),
     OpenApiParameter("search", OpenApiTypes.STR),
     OpenApiParameter("author", OpenApiTypes.STR),
+    OpenApiParameter("year", OpenApiTypes.INT, description="Year a source post was published."),
     OpenApiParameter("category", OpenApiTypes.STR, description="Category slug."),
     OpenApiParameter("min_distance_m", OpenApiTypes.NUMBER),
     OpenApiParameter("max_distance_m", OpenApiTypes.NUMBER),
@@ -274,6 +276,12 @@ def filter_routes(queryset: QuerySet[Route], params: Any) -> QuerySet[Route]:
     author = params.get("author", "").strip()
     if author:
         queryset = queryset.filter(_source_exists(Q(posts__author__username__iexact=author)))
+    year = params.get("year", "").strip()
+    if year:
+        year_value = _int(year, "year")
+        if not 1990 <= year_value <= 2100:
+            raise ParseError("year must be between 1990 and 2100")
+        queryset = queryset.filter(_source_exists(Q(posts__posted_at__year=year_value)))
     category = params.get("category", "").strip()
     if category:
         queryset = queryset.filter(
@@ -454,6 +462,7 @@ class ViewportRouteView(APIView):
             filter_names = (
                 "search",
                 "author",
+                "year",
                 "category",
                 "min_distance_m",
                 "max_distance_m",
