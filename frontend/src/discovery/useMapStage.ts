@@ -9,6 +9,9 @@ import type { Copy } from '../i18n/types'
 
 const ROUTE_SOURCE = 'browse-routes'
 const HEAT_SOURCE = 'browse-heatmap'
+// Pixels around the pointer (mouse, finger) that still count as being on a route line.
+const HIT_RADIUS = 8
+const HIT_RADIUS_TOUCH = 12
 const SELECTED_SOURCE = 'selected-route'
 
 type GeoJSONSourceData = Exclude<Parameters<GeoJSONSource['setData']>[0], string>
@@ -243,27 +246,42 @@ export function useMapStage({
         }
         mapInstance.on('load', syncView)
         mapInstance.on('moveend', syncView)
+        // Route lines are 1 to 3 px wide, so a pointer counts as on a route within a few
+        // pixels of it; a finger gets a wider margin than a mouse.
+        const routesNear = (point: { x: number; y: number }, radius: number) =>
+          mapInstance.queryRenderedFeatures(
+            [
+              [point.x - radius, point.y - radius],
+              [point.x + radius, point.y + radius],
+            ],
+            { layers: ['browse-routes'] },
+          )
+        const routeIds = (features: { properties?: { routeId?: unknown } | null }[]) =>
+          [...new Set(features.map((feature) => String(feature.properties?.routeId ?? '')))].filter(
+            Boolean,
+          )
         mapInstance.on('click', (event) => {
           if (!mapInstance.getLayer('browse-routes')) return
-          const features = mapInstance.queryRenderedFeatures(event.point, {
-            layers: ['browse-routes'],
-          })
-          const ids = [
-            ...new Set(features.map((feature) => String(feature.properties?.routeId ?? ''))),
-          ].filter(Boolean)
+          const coarse = (event.originalEvent as PointerEvent | undefined)?.pointerType === 'touch'
+          const ids = routeIds(routesNear(event.point, coarse ? HIT_RADIUS_TOUCH : HIT_RADIUS))
           if (ids.length) {
             onRouteClick(ids)
           }
         })
         mapInstance.on('mousemove', (event) => {
           if (!mapInstance.getLayer('browse-routes')) return
-          const feature = mapInstance.queryRenderedFeatures(event.point, {
-            layers: ['browse-routes'],
-          })[0]
-          const id = String(feature?.properties?.routeId ?? '')
+          // The route right under the pointer wins over one merely nearby.
+          const [id] = routeIds([
+            ...routesNear(event.point, 2),
+            ...routesNear(event.point, HIT_RADIUS),
+          ])
+          mapInstance.getCanvas().style.cursor = id ? 'pointer' : ''
           onHover(id || null)
         })
-        mapInstance.on('mouseout', () => onHover(null))
+        mapInstance.on('mouseout', () => {
+          mapInstance.getCanvas().style.cursor = ''
+          onHover(null)
+        })
       })
       .catch(() => setError(copyRef.current.mapStartError))
     return () => {
