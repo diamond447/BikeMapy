@@ -156,7 +156,7 @@ def test_heatmap_counts_distinct_routes_crossing_cells(published_route: Route) -
 
 
 @override_settings(SPATIAL_HEATMAP_ZOOMS="3,4,5,6,7,8")
-def test_zoomed_out_viewport_serves_route_lines_from_the_configured_zoom(
+def test_viewport_serves_route_lines_at_every_zoom_unless_configured(
     published_route: Route,
 ) -> None:
     version = published_route.current_approved_version
@@ -167,16 +167,17 @@ def test_zoomed_out_viewport_serves_route_lines_from_the_configured_zoom(
     def mode_at(zoom: int) -> dict[str, Any]:
         return query_viewport(west=12.0, south=48.5, east=19.0, north=51.1, zoom=zoom)
 
-    lines = mode_at(6)
-    assert lines["mode"] == "routes"
-    assert [route["id"] for route in lines["routes"]] == [str(published_route.pk)]
-    assert lines["routes"][0]["geometry"]
-    assert mode_at(5)["mode"] == "heatmap"
-    with override_settings(SPATIAL_ROUTE_LINES_MIN_ZOOM=9):
-        assert mode_at(8)["mode"] == "heatmap"
+    for zoom in (6, 3):  # 3 is below the lowest stored browse zoom (6)
+        lines = mode_at(zoom)
+        assert lines["mode"] == "routes"
+        assert [route["id"] for route in lines["routes"]] == [str(published_route.pk)]
+        assert lines["routes"][0]["geometry"]
+    with override_settings(SPATIAL_ROUTE_LINES_MIN_ZOOM=6):
+        assert mode_at(5)["mode"] == "heatmap"
+        assert mode_at(6)["mode"] == "routes"
 
 
-@override_settings(SPATIAL_HEATMAP_ZOOMS="5")
+@override_settings(SPATIAL_HEATMAP_ZOOMS="5", SPATIAL_ROUTE_LINES_MIN_ZOOM=6)
 def test_filtered_heatmap_limits_after_filtered_count_ordering(published_route: Route) -> None:
     """A filtered low-zoom map must retain the strongest matching cells."""
 
@@ -231,7 +232,9 @@ def test_filtered_heatmap_limits_after_filtered_count_ordering(published_route: 
     assert "IN (SELECT DISTINCT" not in heatmap_sql
 
 
-@override_settings(SPATIAL_HEATMAP_ZOOMS="5", SPATIAL_MAX_CANDIDATE_SCAN=3)
+@override_settings(
+    SPATIAL_HEATMAP_ZOOMS="5", SPATIAL_MAX_CANDIDATE_SCAN=3, SPATIAL_ROUTE_LINES_MIN_ZOOM=6
+)
 def test_filtered_heatmap_limits_after_viewport_relevance_and_reports_overflow() -> None:
     in_view_x, in_view_y = _tile_xy(16.0, 49.0, 5)
     in_view_cell = RouteHeatmapCell.objects.create(
@@ -397,7 +400,7 @@ def test_filter_invalidation_signals_coalesce_and_skip_unlinked_creates() -> Non
         assert bump.call_count == 0
 
 
-@override_settings(SPATIAL_HEATMAP_ZOOMS="5,6")
+@override_settings(SPATIAL_HEATMAP_ZOOMS="5,6", SPATIAL_ROUTE_LINES_MIN_ZOOM=7)
 def test_sparse_requested_heatmap_zoom_uses_nearest_generated_grid(
     published_route: Route,
 ) -> None:

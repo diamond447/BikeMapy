@@ -465,8 +465,9 @@ SPATIAL_BROWSE_ZOOMS = os.getenv("SPATIAL_BROWSE_ZOOMS", "6,8,10,12,14")
 SPATIAL_HTTP_MAX_AGE = env_int("SPATIAL_HTTP_MAX_AGE", 60)
 SPATIAL_HEATMAP_ZOOMS = os.getenv("SPATIAL_HEATMAP_ZOOMS", "3,4,5,6,7,8")
 # From this zoom the viewport serves every route as a simplified line instead of heatmap
-# cells; with a catalogue of about a thousand routes the whole country fits in one answer.
-SPATIAL_ROUTE_LINES_MIN_ZOOM = int(os.getenv("SPATIAL_ROUTE_LINES_MIN_ZOOM", "6"))
+# cells. 0 (default): lines at every zoom, as a catalogue of about a thousand routes fits
+# in one answer; raise it to bring the heatmap back for far-out views.
+SPATIAL_ROUTE_LINES_MIN_ZOOM = int(os.getenv("SPATIAL_ROUTE_LINES_MIN_ZOOM", "0"))
 SPATIAL_MAX_ROUTES_PER_QUERY = int(os.getenv("SPATIAL_MAX_ROUTES_PER_QUERY", "2000"))
 SPATIAL_MAX_CELLS_PER_QUERY = int(os.getenv("SPATIAL_MAX_CELLS_PER_QUERY", "10000"))
 SPATIAL_HARD_MAX_ROUTES_PER_QUERY = int(os.getenv("SPATIAL_HARD_MAX_ROUTES_PER_QUERY", "2000"))

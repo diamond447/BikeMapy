@@ -609,7 +609,7 @@ def _viewport_cache_key(
 def route_lines_min_zoom() -> int:
     """Lowest zoom served as route lines rather than heatmap cells."""
 
-    return int(_setting("SPATIAL_ROUTE_LINES_MIN_ZOOM", 6))
+    return int(_setting("SPATIAL_ROUTE_LINES_MIN_ZOOM", 0))
 
 
 def _heatmap_data_zoom(zoom: int) -> int | None:
@@ -723,6 +723,8 @@ def _query_routes(
     candidate_queryset: QuerySet[Route] | None,
 ) -> dict[str, Any]:
     west, south, east, north = bounds
+    # Below the lowest stored browse zoom, the coarsest stored line stands in.
+    browse_zoom = max(zoom, min(browse_zooms()))
     candidates = _viewport_candidates(candidate_queryset)
     if _use_postgis():
         from django.contrib.gis.geos import Polygon
@@ -731,7 +733,7 @@ def _query_routes(
         relevant_browse_geometry = RouteBrowseGeometry.objects.filter(
             version_id=OuterRef("current_approved_version_id"),
             geometry__intersects=viewport_geometry,
-            zoom__lte=zoom,
+            zoom__lte=browse_zoom,
             zoom__in=browse_zooms(),
         ).values("pk")
         candidates = candidates.filter(Exists(relevant_browse_geometry))
@@ -761,7 +763,7 @@ def _query_routes(
         if route["current_approved_version_id"] is not None
     ]
     browse_rows = RouteBrowseGeometry.objects.filter(
-        version_id__in=version_ids, zoom__lte=zoom, zoom__in=browse_zooms()
+        version_id__in=version_ids, zoom__lte=browse_zoom, zoom__in=browse_zooms()
     ).order_by("version_id", "-zoom")
     browse_by_version: dict[Any, Any] = {}
     if _use_postgis():
