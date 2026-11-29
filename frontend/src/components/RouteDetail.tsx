@@ -6,10 +6,9 @@ import type { Copy, Language } from '../i18n/types'
 import {
   ElevationProfile,
   RouteSources,
-  formatDistance,
-  formatMetric,
+  formatKilometres,
   hasMetric,
-  routeStatus,
+  routeHeading,
 } from './RouteDetailParts'
 import { SidebarFooter } from './SidebarFooter'
 import { interactionFromClick, type InteractionMode } from './interaction'
@@ -37,6 +36,7 @@ type RouteDetailActions = {
   onOpenReport: () => void
   onClose: (interaction: InteractionMode) => void
   onToggleLanguage: () => void
+  onProfileHover: (fraction: number | null) => void
 }
 
 export type RouteDetailProps = {
@@ -80,18 +80,62 @@ export function RouteDetail({
     onOpenReport,
     onClose,
     onToggleLanguage,
+    onProfileHover,
   } = actions
+  const heading = selectedRoute ? routeHeading(selectedRoute, language) : null
+  const metres = new Intl.NumberFormat(language === 'cs' ? 'cs-CZ' : 'en-GB', {
+    maximumFractionDigits: 0,
+  })
+  const routeType =
+    selectedRoute?.loop_status === 'loop'
+      ? copy.loop.toLowerCase()
+      : selectedRoute?.loop_status === 'point_to_point'
+        ? copy.pointToPoint.toLowerCase()
+        : ''
+  const byline = [heading?.byline, routeType].filter(Boolean).join(' · ')
+  const mapyUrl = selectedRoute?.sources[0]?.mapy_url
+  const stats = selectedRoute
+    ? [
+        [
+          copy.distance,
+          selectedRoute.distance_m,
+          formatKilometres(selectedRoute.distance_m, language),
+        ],
+        [copy.ascent, selectedRoute.ascent_m, `${metres.format(Number(selectedRoute.ascent_m))} m`],
+        [
+          copy.descent,
+          selectedRoute.descent_m,
+          `${metres.format(Number(selectedRoute.descent_m))} m`,
+        ],
+      ].filter(([, value]) => hasMetric(value as string | null | undefined))
+    : []
+  const status = selectedMetadataError
+    ? null
+    : (selectedGeometryError ??
+      (selectedRoute
+        ? selectedGeometryLoading
+          ? copy.fullGeometryLoading
+          : null
+        : copy.detailsStillLoading))
   return (
     <section ref={detailNode} className="route-detail" aria-labelledby="route-detail-title">
-      <button
-        type="button"
-        className="back-results"
-        onClick={(event) => onBack(interactionFromClick(event.detail))}
-      >
-        ← {copy.backToResults}
-      </button>
-      <div className="detail-kicker">
-        {copy.selectedRoute}{' '}
+      <div className="detail-topbar">
+        <button
+          type="button"
+          className="back-results"
+          onClick={(event) => onBack(interactionFromClick(event.detail))}
+        >
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path
+              d="M15 5 8 12l7 7"
+              stroke="currentColor"
+              strokeWidth="2.4"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
+          {copy.backToResults}
+        </button>
         {overlap.length > 1 && (
           <span className="overlap-picker">
             <button
@@ -109,137 +153,151 @@ export function RouteDetail({
             </button>
           </span>
         )}
+        <button
+          type="button"
+          className="close-detail"
+          onClick={(event) => onClose(interactionFromClick(event.detail))}
+          aria-label={copy.closeDetails}
+        >
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path
+              d="M6 6l12 12M18 6 6 18"
+              stroke="currentColor"
+              strokeWidth="2.2"
+              strokeLinecap="round"
+            />
+          </svg>
+        </button>
       </div>
-      <h2 id="route-detail-title" ref={headingNode} tabIndex={-1}>
-        {selectedRoute?.title ??
-          (selectedMetadataLoading ? copy.loadingRoute : copy.detailsUnavailable)}
-      </h2>
-      {selectedRoute && (
-        <>
-          {selectedRoute.reviewed && (
-            <div className="reviewed-badge" title={copy.reviewedDisclaimer}>
-              {copy.reviewed}
-            </div>
-          )}
-          {(hasMetric(selectedRoute.distance_m) ||
-            hasMetric(selectedRoute.ascent_m) ||
-            hasMetric(selectedRoute.descent_m) ||
-            selectedRoute.loop_status === 'loop' ||
-            selectedRoute.loop_status === 'point_to_point') && (
-            <dl className="detail-stats">
-              {hasMetric(selectedRoute.distance_m) && (
-                <div>
-                  <dt>{copy.distance}</dt>
-                  <dd>{formatDistance(selectedRoute.distance_m)}</dd>
-                </div>
+      <div className="detail-body">
+        <div className="detail-heading">
+          <span className="detail-strip" aria-hidden="true" />
+          <div>
+            <h2 id="route-detail-title" ref={headingNode} tabIndex={-1}>
+              {heading?.name ??
+                (selectedMetadataLoading ? copy.loadingRoute : copy.detailsUnavailable)}
+            </h2>
+            {byline && <p className="detail-byline">{byline}</p>}
+          </div>
+        </div>
+        {selectedRoute?.reviewed && (
+          <div className="reviewed-badge" title={copy.reviewedDisclaimer}>
+            {copy.reviewed}
+          </div>
+        )}
+        {stats.length > 0 && (
+          <dl className="detail-stats">
+            {stats.map(([label, , value]) => (
+              <div key={label as string}>
+                <dt>{label as string}</dt>
+                <dd>{value as string}</dd>
+              </div>
+            ))}
+          </dl>
+        )}
+        {selectedRoute?.elevation_profile && (
+          <ElevationProfile
+            points={selectedRoute.elevation_profile}
+            copy={copy}
+            language={language}
+            onHover={onProfileHover}
+          />
+        )}
+        {categoriesEnabled && selectedRoute && selectedRoute.categories.length > 0 && (
+          <ul className="detail-categories" aria-label={copy.category}>
+            {selectedRoute.categories.map((category) => (
+              <li key={category.slug}>{category.name}</li>
+            ))}
+          </ul>
+        )}
+        {selectedRoute?.reviewed && (
+          <p className="reviewed-disclaimer">{copy.reviewedDisclaimer}</p>
+        )}
+        {status && <p className="detail-source">{status}</p>}
+        {selectedMetadataError && (
+          <button type="button" className="detail-retry" onClick={onRetryMetadata}>
+            {copy.retryDetails}
+          </button>
+        )}
+        {selectedGeometryError && (
+          <button type="button" className="detail-retry" onClick={onRetryGeometry}>
+            {copy.retryGeometry}
+          </button>
+        )}
+        {selectedRoute && (
+          <>
+            <div className="detail-actions">
+              {selectedRoute.gpx_download_url ? (
+                <a
+                  className="detail-primary"
+                  href={selectedRoute.gpx_download_url}
+                  download
+                  onClick={() => trackProductEvent('gpx_download_click')}
+                >
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                    <path
+                      d="M12 4v11M7 10l5 5 5-5M5 20h14"
+                      stroke="currentColor"
+                      strokeWidth="2.2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                  {copy.gpxDownload}
+                </a>
+              ) : (
+                <button
+                  type="button"
+                  className="detail-primary"
+                  disabled
+                  title={copy.gpxUnavailable}
+                >
+                  {copy.gpxDownload}
+                </button>
               )}
-              {hasMetric(selectedRoute.ascent_m) && (
-                <div>
-                  <dt>{copy.ascent}</dt>
-                  <dd>{formatMetric(selectedRoute.ascent_m, 'm')}</dd>
-                </div>
-              )}
-              {hasMetric(selectedRoute.descent_m) && (
-                <div>
-                  <dt>{copy.descent}</dt>
-                  <dd>{formatMetric(selectedRoute.descent_m, 'm')}</dd>
-                </div>
-              )}
-              {(selectedRoute.loop_status === 'loop' ||
-                selectedRoute.loop_status === 'point_to_point') && (
-                <div>
-                  <dt>{copy.routeType}</dt>
-                  <dd>{selectedRoute.loop_status === 'loop' ? copy.loop : copy.pointToPoint}</dd>
-                </div>
-              )}
-            </dl>
-          )}
-          {selectedRoute.elevation_profile && (
-            <ElevationProfile points={selectedRoute.elevation_profile} copy={copy} />
-          )}
-          {categoriesEnabled && selectedRoute.categories.length > 0 && (
-            <ul className="detail-categories" aria-label={copy.category}>
-              {selectedRoute.categories.map((category) => (
-                <li key={category.slug}>{category.name}</li>
-              ))}
-            </ul>
-          )}
-          {selectedRoute.reviewed && (
-            <p className="reviewed-disclaimer">{copy.reviewedDisclaimer}</p>
-          )}
-        </>
-      )}
-      <p className="detail-source">
-        {selectedMetadataError
-          ? null
-          : (selectedGeometryError ??
-            (selectedRoute
-              ? `${routeStatus(selectedRoute.source_status, copy)} · ${selectedGeometryLoading ? copy.fullGeometryLoading : copy.geometryFramed}`
-              : copy.detailsStillLoading))}
-      </p>
-      {selectedMetadataError && (
-        <button type="button" className="detail-retry" onClick={onRetryMetadata}>
-          {copy.retryDetails}
-        </button>
-      )}
-      {selectedGeometryError && (
-        <button type="button" className="detail-retry" onClick={onRetryGeometry}>
-          {copy.retryGeometry}
-        </button>
-      )}
-      {selectedRoute && (
-        <>
-          <RouteSources route={selectedRoute} copy={copy} language={language} />
-          <div className="detail-actions" aria-label={copy.share}>
-            <a className="detail-link" href={permanentRouteUrl}>
-              {copy.share}
-            </a>
-            <button type="button" className="detail-link" onClick={onCopyLink}>
-              {shareState === 'copied'
-                ? copy.copied
-                : shareState === 'failed'
-                  ? copy.copyFailed
-                  : copy.copyLink}
-            </button>
-            {selectedRoute.gpx_download_url ? (
-              <a
-                className="detail-link"
-                href={selectedRoute.gpx_download_url}
-                download
-                onClick={() => trackProductEvent('gpx_download_click')}
-              >
-                {copy.gpxDownload}
+              <div className="detail-secondary">
+                {mapyUrl && (
+                  <a
+                    className="detail-link"
+                    href={mapyUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    aria-label={copy.mapyLink}
+                    onClick={() => trackProductEvent('original_source_click')}
+                  >
+                    {copy.openInMapy}
+                  </a>
+                )}
+                <button type="button" className="detail-link" onClick={onCopyLink}>
+                  {shareState === 'copied'
+                    ? copy.copied
+                    : shareState === 'failed'
+                      ? copy.copyFailed
+                      : copy.share}
+                </button>
+              </div>
+              <a className="sr-only" href={permanentRouteUrl}>
+                {copy.copyLink}
               </a>
-            ) : (
-              <button type="button" className="detail-link" disabled title={copy.gpxUnavailable}>
-                {copy.gpxDownload}
+            </div>
+            {selectedRoute.gpx_download_url === null && (
+              <p className="gpx-notice">{copy.gpxUnavailable}</p>
+            )}
+            <RouteSources route={selectedRoute} copy={copy} language={language} />
+            {reportsEnabled && (
+              <button
+                type="button"
+                className="detail-report"
+                ref={reportTriggerNode}
+                onClick={onOpenReport}
+              >
+                {copy.report}
               </button>
             )}
-          </div>
-          {selectedRoute.gpx_download_url === null && (
-            <p className="gpx-notice">{copy.gpxUnavailable}</p>
-          )}
-          {reportsEnabled && (
-            <button
-              type="button"
-              className="detail-link detail-report"
-              ref={reportTriggerNode}
-              onClick={onOpenReport}
-            >
-              {copy.report}
-            </button>
-          )}
-        </>
-      )}
+          </>
+        )}
+      </div>
       <SidebarFooter copy={copy} language={language} onToggleLanguage={onToggleLanguage} />
-      <button
-        type="button"
-        className="close-detail"
-        onClick={(event) => onClose(interactionFromClick(event.detail))}
-        aria-label={copy.closeDetails}
-      >
-        ×
-      </button>
     </section>
   )
 }

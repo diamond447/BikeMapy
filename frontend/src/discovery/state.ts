@@ -4,6 +4,7 @@ import type { DiscoveryState, Filters, ViewState } from './types'
 export const DEFAULT_FILTERS: Filters = {
   search: '',
   author: '',
+  year: '',
   category: '',
   min_distance_m: '',
   max_distance_m: '',
@@ -38,6 +39,7 @@ export function parseState(): DiscoveryState {
   const aliases: Record<keyof Filters, string> = {
     search: 'q',
     author: 'author',
+    year: 'year',
     category: 'category',
     min_distance_m: 'dmin',
     max_distance_m: 'dmax',
@@ -86,6 +88,7 @@ export function writeUrl(
   const aliases: Record<keyof Filters, string> = {
     search: 'q',
     author: 'author',
+    year: 'year',
     category: 'category',
     min_distance_m: 'dmin',
     max_distance_m: 'dmax',
