@@ -182,7 +182,14 @@ def test_mtbiker_thread_page_maps_to_its_thread_and_reads_wrapped_mapy_links() -
     # Links to other topics on mtbiker.cz are not followed.
     assert thread.thread_urls == ()
     assert thread.listing_urls == ()
-    first, reply = thread.posts
+    opening, first, reply = thread.posts
+    # The opening post sits in its own block above the replies (it repeats on every page).
+    assert opening.external_id == "2600000"
+    assert opening.url == f"{MTBIKER_URL}#post2600000"
+    assert opening.author == "zakladatel"
+    assert opening.author_external_id == "1200003"
+    assert opening.posted_at == datetime(2022, 3, 5, 18, 42, tzinfo=UTC)
+    assert opening.source_urls == ("https://mapy.cz/s/opening-route",)
     assert first.external_id == "2600001"
     assert first.url == f"{MTBIKER_URL}/p2600001"
     assert first.author == "cyklista"
@@ -194,7 +201,10 @@ def test_mtbiker_thread_page_maps_to_its_thread_and_reads_wrapped_mapy_links() -
         "https://www.mapy.cz/turisticka?planovani-trasy&x=16.01&y=49.62",
     )
     assert reply.posted_at == datetime(2026, 11, 6, 9, 40, tzinfo=UTC)
-    assert reply.source_urls == ()
+    # The wrapped target keeps the markup's "&amp;"; the link text is shortened with "…".
+    assert reply.source_urls == (
+        "https://mapy.cz/turisticka?planovani-trasy&rc=9lvOHxTn-WhhveCu&x=16.49",
+    )
 
 
 @pytest.mark.parametrize(
@@ -1291,8 +1301,11 @@ def test_backfill_follows_threads_moved_to_mtbiker_through_all_their_pages() -> 
     assert f"{MTBIKER_URL}/page-3" in fetcher.urls
     thread = ForumThread.objects.get(external_id="mtbiker:50001")
     assert thread.url == MTBIKER_URL
-    assert ForumPost.objects.filter(thread=thread).count() == 4
+    # The opening post repeats on both pages but is stored once.
+    assert ForumPost.objects.filter(thread=thread).count() == 5
     assert set(RouteSource.objects.values_list("mapy_url", flat=True)) == {
+        "https://mapy.cz/s/opening-route",
         "https://mapy.cz/s/sanitized-route",
+        "https://mapy.cz/turisticka?planovani-trasy&rc=9lvOHxTn-WhhveCu&x=16.49",
         "https://www.mapy.cz/turisticka?planovani-trasy&x=16.01&y=49.62",
     }
