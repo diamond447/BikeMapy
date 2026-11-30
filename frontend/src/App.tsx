@@ -170,7 +170,7 @@ function App() {
   useEffect(() => {
     if (!selectedId || trackedRouteRef.current === selectedId) return
     trackedRouteRef.current = selectedId
-    trackProductEvent('route_detail_view')
+    trackProductEvent('route_detail_view', selectedId)
   }, [selectedId])
 
   useEffect(() => {

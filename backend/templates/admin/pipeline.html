@@ -1,0 +1,146 @@
+{% extends "admin/base_site.html" %}
+
+{% block breadcrumbs %}
+<div class="breadcrumbs">
+  <a href="{% url 'owner_admin:index' %}">Home</a> &rsaquo; Pipeline
+</div>
+{% endblock %}
+
+{% block content %}
+<style>
+  .pipeline { display: grid; gap: 20px; max-width: 1200px; }
+  .pipeline table { width: 100%; }
+  .pipeline td.num, .pipeline th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .pipeline .examples { margin: 4px 0 0; padding-left: 18px; font-size: 12px; }
+  .pipeline .kinds { color: var(--body-quiet-color); font-size: 12px; }
+  .pipeline .reason { font-family: monospace; font-size: 12px; word-break: break-word; }
+  .pipeline form { margin: 0; }
+  .pipeline .hint { color: var(--body-quiet-color); margin: 0 0 8px; }
+</style>
+<p class="hint">Generated {{ overview.generated_at|date:"Y-m-d H:i" }}. Reload the page to refresh.</p>
+<div class="pipeline">
+
+  <div class="module" id="pipeline-crawl">
+    <table>
+      <caption>1 · Forum crawl ({{ overview.crawl.pages_total }} pages)</caption>
+      <thead><tr><th>Page status</th><th class="num">Pages</th></tr></thead>
+      {% for status, label, count in overview.crawl.pages %}
+      <tr>
+        <td><a href="{% url 'owner_admin:ingestion_crawlpagework_changelist' %}?status__exact={{ status }}">{{ label }}</a></td>
+        <td class="num">{{ count }}</td>
+      </tr>
+      {% endfor %}
+    </table>
+    {% if overview.crawl.failures %}
+    <table>
+      <thead><tr><th>Latest failed pages</th><th>Code</th><th>Error</th></tr></thead>
+      {% for page in overview.crawl.failures %}
+      <tr>
+        <td class="reason"><a href="{{ page.url }}" rel="noreferrer" target="_blank">{{ page.url|truncatechars:80 }}</a></td>
+        <td>{{ page.status_code|default:"" }}</td>
+        <td class="reason">{{ page.last_error|truncatechars:160 }}</td>
+      </tr>
+      {% endfor %}
+    </table>
+    {% endif %}
+  </div>
+
+  <div class="module" id="pipeline-sources">
+    <table>
+      <caption>2 · Mapy links found in posts ({{ overview.sources.total }})</caption>
+      <thead>
+        <tr>
+          <th>Link kind</th>
+          {% for label in overview.sources.statuses %}<th class="num">{{ label }}</th>{% endfor %}
+          <th class="num">Total</th>
+        </tr>
+      </thead>
+      {% for row in overview.sources.rows %}
+      <tr>
+        <td>{{ row.kind }}</td>
+        {% for count in row.counts %}<td class="num">{{ count }}</td>{% endfor %}
+        <td class="num">{{ row.total }}</td>
+      </tr>
+      {% endfor %}
+      <tr>
+        <th>All links</th>
+        {% for count in overview.sources.totals %}<th class="num">{{ count }}</th>{% endfor %}
+        <th class="num">{{ overview.sources.total }}</th>
+      </tr>
+    </table>
+  </div>
+
+  <div class="module" id="pipeline-imports">
+    <table>
+      <caption>3 · GPX import attempts</caption>
+      <thead><tr><th>Attempt status</th><th class="num">Attempts</th></tr></thead>
+      {% for status, label, count in overview.imports %}
+      <tr>
+        <td><a href="{% url 'owner_admin:ingestion_extractionattempt_changelist' %}?status__exact={{ status }}">{{ label }}</a></td>
+        <td class="num">{{ count }}</td>
+      </tr>
+      {% endfor %}
+    </table>
+  </div>
+
+  <div class="module" id="pipeline-failures">
+    <table>
+      <caption>4 · Why links failed (sources in the failed state, by reason)</caption>
+      <thead><tr><th class="num">Sources</th><th>Reason and examples</th><th>Retry</th></tr></thead>
+      {% for group in overview.failure_groups %}
+      <tr>
+        <td class="num">{{ group.count }}</td>
+        <td>
+          <div class="reason">{{ group.reason }}</div>
+          <div class="kinds">{% for kind, count in group.kind_counts %}{{ kind }}: {{ count }}{% if not forloop.last %} · {% endif %}{% endfor %}</div>
+          <ul class="examples">
+            {% for source in group.examples %}
+            <li><a href="{% url 'owner_admin:catalogue_routesource_change' source.pk %}">{{ source.mapy_url|truncatechars:90 }}</a></li>
+            {% endfor %}
+          </ul>
+        </td>
+        <td>
+          <form method="post" action="{% url 'owner_admin:pipeline_requeue' group.key %}">
+            {% csrf_token %}
+            <button type="submit" class="button">Retry {{ group.count }}</button>
+          </form>
+        </td>
+      </tr>
+      {% empty %}
+      <tr><td colspan="3">No failed sources.</td></tr>
+      {% endfor %}
+    </table>
+    <p class="hint">Retry queues a new import attempt for every failed source in the group, also past the automatic limit of attempts. The next maintenance run sends them.</p>
+  </div>
+
+  <div class="module" id="pipeline-catalogue">
+    <table>
+      <caption>5 · Published routes</caption>
+      <tr><th scope="row">In the catalogue</th><td class="num">{{ overview.catalogue.published }}</td></tr>
+      <tr><th scope="row">Added in the last 24 hours</th><td class="num">{{ overview.catalogue.last_day }}</td></tr>
+      <tr><th scope="row">Added in the last 7 days</th><td class="num">{{ overview.catalogue.last_week }}</td></tr>
+    </table>
+  </div>
+
+  <div class="module" id="pipeline-views">
+    <table>
+      <caption>6 · Route detail views (counts only, nothing about visitors)</caption>
+      <thead><tr><th>Day</th><th class="num">Views</th></tr></thead>
+      {% for day, count in overview.views.daily %}
+      <tr><td>{{ day|date:"D j. n." }}</td><td class="num">{{ count }}</td></tr>
+      {% endfor %}
+    </table>
+    <table>
+      <thead><tr><th>Most viewed in the last 30 days</th><th class="num">Views</th></tr></thead>
+      {% for row in overview.views.top %}
+      <tr>
+        <td><a href="{% url 'owner_admin:catalogue_route_change' row.route_id %}">{{ row.route__display_title|default:row.route__thread_title|default:row.route_id }}</a></td>
+        <td class="num">{{ row.total }}</td>
+      </tr>
+      {% empty %}
+      <tr><td colspan="2">No route views counted yet.</td></tr>
+      {% endfor %}
+    </table>
+  </div>
+</div>
+{% endblock %}

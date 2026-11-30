@@ -167,7 +167,7 @@ export function RouteSources({
                   target="_blank"
                   rel="noreferrer"
                   aria-label={copy.sourceLink(post.thread_title)}
-                  onClick={() => trackProductEvent('original_source_click')}
+                  onClick={() => trackProductEvent('original_source_click', route.id)}
                 >
                   <span className="source-thread">{post.thread_title || post.url}</span>
                   {post.author && (
@@ -187,7 +187,7 @@ export function RouteSources({
                   target="_blank"
                   rel="noreferrer"
                   aria-label={copy.mapyLink}
-                  onClick={() => trackProductEvent('original_source_click')}
+                  onClick={() => trackProductEvent('original_source_click', route.id)}
                 >
                   {source.title || copy.mapyLink}
                 </a>

@@ -19,11 +19,16 @@ export function setupCloudflareWebAnalytics(documentRef: Document = document): v
   documentRef.head.appendChild(script)
 }
 
-/** Best effort: failures are ignored so analytics never affects browsing. */
-export function trackProductEvent(event: ProductEvent): void {
+/**
+ * Best effort: failures are ignored so analytics never affects browsing. The route id, when
+ * given, counts the event for that route too; nothing about the visitor is sent.
+ */
+export function trackProductEvent(event: ProductEvent, routeId?: string): void {
   try {
     if (typeof navigator.sendBeacon !== 'function') return
-    navigator.sendBeacon(`${apiBaseUrl}/api/v1/analytics/events/`, new URLSearchParams({ event }))
+    const body = new URLSearchParams({ event })
+    if (routeId) body.set('route', routeId)
+    navigator.sendBeacon(`${apiBaseUrl}/api/v1/analytics/events/`, body)
   } catch {
     // Browsers without sendBeacon (or blocked requests) do not affect the product.
   }

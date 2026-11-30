@@ -170,3 +170,39 @@ def test_event_endpoint_is_csrf_independent_but_does_not_expose_counts() -> None
 
     assert response.status_code == 202
     assert not response.content
+
+
+def test_event_with_a_route_also_counts_for_that_route() -> None:
+    from apps.analytics.models import RouteEventCounter
+    from apps.catalogue.models import Route
+
+    route = Route.objects.create()
+    for _ in range(2):
+        response = Client().post(
+            "/api/v1/analytics/events/",
+            data=f"event=route_detail_view&route={route.pk}",
+            content_type="application/x-www-form-urlencoded",
+        )
+        assert response.status_code == 202
+    counter = RouteEventCounter.objects.get()
+    assert (counter.route_id, counter.event, counter.count) == (route.pk, "route_detail_view", 2)
+    assert AnalyticsCounter.objects.get().count == 2
+
+
+def test_unknown_or_malformed_route_is_not_stored() -> None:
+    from apps.analytics.models import RouteEventCounter
+
+    unknown = Client().post(
+        "/api/v1/analytics/events/",
+        data={"event": "gpx_download_click", "route": "00000000-0000-4000-8000-000000000000"},
+        content_type="application/json",
+    )
+    malformed = Client().post(
+        "/api/v1/analytics/events/",
+        data={"event": "gpx_download_click", "route": "not-a-uuid"},
+        content_type="application/json",
+    )
+    assert unknown.status_code == 202
+    assert malformed.status_code == 400
+    assert not RouteEventCounter.objects.exists()
+    assert AnalyticsCounter.objects.get().count == 1
