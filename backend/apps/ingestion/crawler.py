@@ -122,7 +122,14 @@ def _text(node: Any) -> str:
 
 
 def _absolute(base: str, href: str) -> str:
-    return urljoin(base, href) if href else ""
+    """The link made absolute, or "" for an address urllib cannot read (e.g. a stray "[")."""
+
+    if not href:
+        return ""
+    try:
+        return urljoin(base, href)
+    except ValueError:
+        return ""
 
 
 def _is_mapy_host(hostname: str | None) -> bool:

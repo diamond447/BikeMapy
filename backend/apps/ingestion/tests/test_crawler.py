@@ -1309,3 +1309,15 @@ def test_backfill_follows_threads_moved_to_mtbiker_through_all_their_pages() -> 
         "https://mapy.cz/turisticka?planovani-trasy&rc=9lvOHxTn-WhhveCu&x=16.49",
         "https://www.mapy.cz/turisticka?planovani-trasy&x=16.01&y=49.62",
     }
+
+
+def test_a_malformed_link_does_not_lose_the_rest_of_the_page() -> None:
+    page = (
+        "<html><head><title>Vlákno</title></head><body><h1>Vlákno</h1>"
+        '<article data-post-id="1"><a href="http://[broken">rozbitý odkaz</a>'
+        '<a href="https://mapy.cz/s/after-broken">trasa</a></article></body></html>'
+    )
+    parsed = BeautifulSoupBikeForumParser().parse(
+        page, "https://www.bike-forum.cz/forum/vlakno-s-rozbitym-odkazem"
+    )
+    assert [post.source_urls for post in parsed.posts] == [("https://mapy.cz/s/after-broken",)]
