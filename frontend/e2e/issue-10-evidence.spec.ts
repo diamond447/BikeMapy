@@ -197,3 +197,47 @@ test('a route tapped on the phone map opens its detail half way up', async ({ pa
   await page.getByRole('searchbox').fill('brno')
   await expect(page.locator('.search-wordmark')).toHaveCount(0)
 })
+
+test('the phone sheet follows a drag and the route detail folds without closing', async ({
+  page,
+}) => {
+  await installEvidenceFixtures(page)
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto('/')
+  const position = page.getByTestId('sheet-position')
+  await expect(position).toHaveAttribute('data-position', 'collapsed')
+  const drag = async (selector: string, dy: number) => {
+    const box = await page.locator(selector).first().boundingBox()
+    if (!box) throw new Error(`${selector} is not measurable`)
+    const x = box.x + box.width / 2
+    const y = box.y + box.height / 2
+    await page.mouse.move(x, y)
+    await page.mouse.down()
+    // Slow steps (about 0.3 px per ms): a drag, not a flick.
+    const steps = Math.ceil(Math.abs(dy) / 8)
+    for (let step = 1; step <= steps; step += 1) {
+      await page.mouse.move(x, y + (dy * step) / steps)
+      await page.waitForTimeout(30)
+    }
+    await page.mouse.up()
+  }
+  await drag('.panel-toggle', -380)
+  await expect(position).toHaveAttribute('data-position', 'half')
+  await page.getByRole('button', { name: /south moravia ridge ride/i }).click()
+  await expect(page.locator('.route-sheet .route-detail h2')).toBeVisible()
+  await page.screenshot({
+    path: 'test-results/issue-10-screenshots/mobile-detail-open.png',
+    animations: 'disabled',
+  })
+  // Pull the detail down: the route stays selected and on the map.
+  await drag('.route-detail .sheet-handle', 600)
+  await expect(position).toHaveAttribute('data-position', 'collapsed')
+  await expect(page.locator('.route-sheet .route-detail .back-results')).toBeVisible()
+  await expect(page).toHaveURL(/route=/)
+  await page.screenshot({
+    path: 'test-results/issue-10-screenshots/mobile-detail-folded.png',
+    animations: 'disabled',
+  })
+  await page.getByRole('button', { name: /expand panel/i }).click()
+  await expect(position).toHaveAttribute('data-position', 'half')
+})

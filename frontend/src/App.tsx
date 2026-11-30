@@ -9,6 +9,13 @@ import { useViewport } from './discovery/useViewport'
 import { useSelectedRoute } from './discovery/useSelectedRoute'
 import { useReport } from './discovery/useReport'
 import { useMapStage } from './discovery/useMapStage'
+import {
+  nextSheetPosition,
+  sheetHeightCss,
+  sheetHeightPx,
+  type SheetPosition,
+} from './discovery/sheet'
+import { useSheetDrag } from './discovery/useSheetDrag'
 import { RouteBrowser } from './components/RouteBrowser'
 import { RouteDetail } from './components/RouteDetail'
 import { ReportDialog } from './components/ReportDialog'
@@ -79,7 +86,7 @@ function App() {
   const [profileCursor, setProfileCursor] = useState<number | null>(null)
   const isMobileViewport = typeof window !== 'undefined' && window.innerWidth <= 700
   const [panelOpen, setPanelOpen] = useState(!isMobileViewport)
-  const [mobileSheetPosition, setMobileSheetPosition] = useState<'collapsed' | 'half' | 'full'>(
+  const [mobileSheetPosition, setMobileSheetPosition] = useState<SheetPosition>(
     // A shared route link opens with its detail showing.
     isMobileViewport ? (initial.routeId ? 'half' : 'collapsed') : 'full',
   )
@@ -89,10 +96,10 @@ function App() {
   const [retryToken, setRetryToken] = useState(0)
   const [mapRetry, setMapRetry] = useState(0)
   const [shareState, setShareState] = useState<'idle' | 'copied' | 'failed'>('idle')
-  const [mobilePanelHeight, setMobilePanelHeight] = useState<number | null>(null)
-  const [mobileDetailHeight, setMobileDetailHeight] = useState<number | null>(null)
   const trackedRouteRef = useRef<string | null>(null)
   const mapNode = useRef<HTMLDivElement>(null)
+  const shellNode = useRef<HTMLElement>(null)
+  const sheetNode = useRef<HTMLDivElement>(null)
   const panelNode = useRef<HTMLElement>(null)
   const detailNode = useRef<HTMLElement>(null)
   const detailHeadingNode = useRef<HTMLHeadingElement>(null)
@@ -205,7 +212,6 @@ function App() {
       setSelectedId(id)
       setOverlap(id ? [id] : [])
       if (window.innerWidth <= 700) {
-        setMobilePanelHeight(null)
         if (id) {
           setPanelOpen(false)
           setMobileSheetPosition('full')
@@ -215,6 +221,9 @@ function App() {
         } else {
           setMobileSheetPosition('collapsed')
         }
+      } else if (id) {
+        // The detail shows in the side panel, so a hidden panel comes back.
+        setPanelOpen(true)
       }
       if (push) writeUrl(filters, view, id, 'push', viewportOnly)
     },
@@ -251,9 +260,7 @@ function App() {
     selected,
     selectedId,
     hoveredRouteId,
-    panelOpen,
-    mobilePanelHeight,
-    mobileDetailHeight,
+    mobileSheetHeight: sheetHeightPx(mobileSheetPosition, window.innerHeight),
     mapRetry,
     profileCursor,
     copy,
@@ -268,8 +275,9 @@ function App() {
       if (window.innerWidth <= 700) {
         // A route tapped on the phone map opens its detail half way up, over the map.
         setPanelOpen(false)
-        setMobilePanelHeight(null)
         setMobileSheetPosition('half')
+      } else {
+        setPanelOpen(true)
       }
       writeUrl(filtersRef.current, viewRef.current, ids[0], 'push', viewportOnlyRef.current)
     },
@@ -280,7 +288,6 @@ function App() {
 
   useEffect(() => {
     if (selectedId && window.innerWidth <= 700) {
-      setMobilePanelHeight(null)
       setPanelOpen(false)
     }
   }, [selectedId])
@@ -318,50 +325,12 @@ function App() {
       if (restoreResultsFocus && window.innerWidth <= 700) {
         setPanelOpen(true)
         setMobileSheetPosition('half')
-        setMobilePanelHeight(null)
       }
       jumpTo(next.view)
     }
     window.addEventListener('popstate', handlePopState)
     return () => window.removeEventListener('popstate', handlePopState)
   }, [jumpTo, selectedId])
-  useEffect(() => {
-    const panel = panelNode.current
-    if (!panel) return
-    const updateHeight = () => {
-      const height = panel.getBoundingClientRect().height
-      setMobilePanelHeight(height > 0 ? height : null)
-    }
-    updateHeight()
-    if (typeof ResizeObserver === 'undefined') return
-    const observer = new ResizeObserver(updateHeight)
-    observer.observe(panel)
-    return () => observer.disconnect()
-  }, [panelOpen])
-  useEffect(() => {
-    const detail = detailNode.current
-    if (!detail) {
-      setMobileDetailHeight(null)
-      return
-    }
-    const updateHeight = () => {
-      const height = detail.getBoundingClientRect().height
-      setMobileDetailHeight(height > 0 ? height : null)
-    }
-    updateHeight()
-    if (typeof ResizeObserver === 'undefined') return
-    const observer = new ResizeObserver(updateHeight)
-    observer.observe(detail)
-    return () => observer.disconnect()
-  }, [
-    selectedGeometryError,
-    selectedGeometryLoading,
-    selectedMetadataError,
-    selectedMetadataLoading,
-    selectedRoute,
-    selectionVisible,
-  ])
-
   const updateFilter = (key: keyof Filters, value: string) =>
     setFilters((current) => ({ ...current, [key]: value }))
   const resetFilters = () => setFilters(DEFAULT_FILTERS)
@@ -376,7 +345,7 @@ function App() {
     }
   }
   const toggleLanguage = () => setLanguage((current) => (current === 'en' ? 'cs' : 'en'))
-  const setSheetPosition = (position: 'collapsed' | 'half' | 'full') => {
+  const setSheetPosition = (position: SheetPosition) => {
     if (position === 'collapsed') {
       setPanelOpen(false)
       setMobileSheetPosition('collapsed')
@@ -384,8 +353,10 @@ function App() {
       setPanelOpen(true)
       setMobileSheetPosition(position)
     }
-    setMobilePanelHeight(null)
   }
+  useSheetDrag(shellNode, sheetNode, mobileSheetPosition, setSheetPosition)
+  // On a phone the route detail shares the sheet; folding it keeps the route selected.
+  const cycleSheet = () => setSheetPosition(nextSheetPosition(mobileSheetPosition))
   const nextOverlap = (direction: number) => {
     if (overlap.length < 2) return
     const nextIndex = (Math.max(0, selectedIndex) + direction + overlap.length) % overlap.length
@@ -393,32 +364,18 @@ function App() {
     writeUrl(filters, view, overlap[nextIndex], 'push', viewportOnly)
   }
   const handlePanelToggle = () => {
-    if (mobileSelectionActive) {
-      selectRoute(null, false)
-      return
-    }
     if (window.innerWidth <= 700) {
-      const next =
-        mobileSheetPosition === 'collapsed'
-          ? 'half'
-          : mobileSheetPosition === 'half'
-            ? 'full'
-            : 'collapsed'
-      setSheetPosition(next)
+      setSheetPosition(nextSheetPosition(mobileSheetPosition))
     } else setSheetPosition(panelOpen ? 'collapsed' : 'full')
   }
   return (
     <main
+      ref={shellNode}
       className="app-shell"
       data-sheet-position={mobileSheetPosition}
       style={
         {
-          '--mobile-sheet-height':
-            mobileSheetPosition === 'collapsed'
-              ? '84px'
-              : mobileSheetPosition === 'half'
-                ? '50dvh'
-                : '82dvh',
+          '--mobile-sheet-height': sheetHeightCss(mobileSheetPosition),
         } as CSSProperties
       }
     >
@@ -447,7 +404,7 @@ function App() {
         onRetryMap={() => setMapRetry((current) => current + 1)}
         onRetryData={retry}
       />
-      <div className="route-sheet">
+      <div className="route-sheet" ref={sheetNode}>
         <RouteBrowser
           panelNode={panelNode}
           copy={copy}
@@ -505,6 +462,8 @@ function App() {
               permanentRouteUrl,
               shareState,
               reportsEnabled: REPORTS_ENABLED,
+              sheetToggleLabel:
+                mobileSheetPosition === 'full' ? copy.collapseSheet : copy.expandSheet,
             }}
             actions={{
               onBack: (interaction) => selectRoute(null, true, interaction),
@@ -516,6 +475,7 @@ function App() {
               onClose: (interaction) => selectRoute(null, true, interaction),
               onToggleLanguage: toggleLanguage,
               onProfileHover: setProfileCursor,
+              onSheetToggle: cycleSheet,
             }}
           />
         )}

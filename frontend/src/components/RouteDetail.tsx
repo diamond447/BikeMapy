@@ -25,6 +25,8 @@ type RouteDetailData = {
   shareState: 'idle' | 'copied' | 'failed'
   reportsEnabled: boolean
   categoriesEnabled: boolean
+  /** Phone sheet handle: what a tap on it does next. */
+  sheetToggleLabel: string
 }
 
 type RouteDetailActions = {
@@ -37,6 +39,7 @@ type RouteDetailActions = {
   onClose: (interaction: InteractionMode) => void
   onToggleLanguage: () => void
   onProfileHover: (fraction: number | null) => void
+  onSheetToggle: () => void
 }
 
 export type RouteDetailProps = {
@@ -69,6 +72,7 @@ export function RouteDetail({
     selectedIndex,
     permanentRouteUrl,
     shareState,
+    sheetToggleLabel,
     reportsEnabled,
   } = data
   const {
@@ -81,6 +85,7 @@ export function RouteDetail({
     onClose,
     onToggleLanguage,
     onProfileHover,
+    onSheetToggle,
   } = actions
   const heading = selectedRoute ? routeHeading(selectedRoute, language) : null
   const metres = new Intl.NumberFormat(language === 'cs' ? 'cs-CZ' : 'en-GB', {
@@ -119,7 +124,16 @@ export function RouteDetail({
         : copy.detailsStillLoading))
   return (
     <section ref={detailNode} className="route-detail" aria-labelledby="route-detail-title">
-      <div className="detail-topbar">
+      <button
+        type="button"
+        className="sheet-handle"
+        data-sheet-handle
+        aria-label={sheetToggleLabel}
+        onClick={onSheetToggle}
+      >
+        <span aria-hidden="true" />
+      </button>
+      <div className="detail-topbar" data-sheet-handle>
         <button
           type="button"
           className="back-results"
