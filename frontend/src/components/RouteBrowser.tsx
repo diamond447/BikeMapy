@@ -91,6 +91,7 @@ export function RouteBrowser({ panelNode, copy, language, data, ui, actions }: R
       <button
         type="button"
         className="panel-toggle"
+        data-sheet-handle
         onClick={onPanelToggle}
         disabled={mobileSelectionActive}
         aria-expanded={panelOpen}
@@ -153,7 +154,7 @@ export function RouteBrowser({ panelNode, copy, language, data, ui, actions }: R
         )}
       </div>
       <div id="route-browser" className="panel-content">
-        <div className="results-heading">
+        <div className="results-heading" data-sheet-handle>
           <h2>{loading ? copy.reading : error ? copy.unavailable : copy.resultHeading}</h2>
           <span className="results-count">{!loading && !error && copy.routeCount(count)}</span>
           {Object.values(filters).some(Boolean) && (
