@@ -25,6 +25,7 @@ a {
 }
 .app-shell {
   min-height: 100vh;
+  min-height: 100dvh;
   overflow: hidden;
   position: relative;
 }
@@ -139,6 +140,7 @@ a {
 .map-stage {
   background: #c0d5ca;
   height: 100vh;
+  height: 100dvh;
   min-height: 660px;
   overflow: hidden;
   position: relative;
@@ -226,6 +228,7 @@ a {
   flex-direction: column;
   left: 32px;
   max-height: calc(100vh - 126px);
+  max-height: calc(100dvh - 126px);
   max-width: 390px;
   position: absolute;
   top: 94px;
@@ -875,6 +878,7 @@ h1 {
   }
   .map-stage {
     min-height: 100vh;
+    min-height: 100dvh;
   }
   .route-panel {
     bottom: 0;
@@ -918,6 +922,7 @@ h1 {
     left: 12px;
     max-width: none;
     max-height: calc(100vh - var(--mobile-sheet-height) - 18px);
+    max-height: calc(100dvh - var(--mobile-sheet-height) - 18px);
     overflow: auto;
     padding: 14px 17px;
     right: 12px;
@@ -961,6 +966,7 @@ h1 {
   .route-detail {
     left: 0;
     max-height: 100vh;
+    max-height: 100dvh;
     top: 0;
     width: 360px;
   }
@@ -970,11 +976,13 @@ h1 {
     border-left: 0;
     border-top: 0;
     height: 100vh;
+    height: 100dvh;
   }
 
   .route-detail {
     bottom: 0;
     height: 100vh;
+    height: 100dvh;
   }
 
   .app-footer {
@@ -1096,6 +1104,7 @@ h1 {
   box-shadow: 0 9px 28px rgba(24, 60, 53, 0.12);
   left: 26px;
   max-height: calc(100vh - 112px);
+  max-height: calc(100dvh - 112px);
   max-width: 360px;
   top: 80px;
   width: 360px;
@@ -1258,6 +1267,7 @@ h1 {
   color: var(--atlas-ink);
   left: 26px;
   max-height: calc(100vh - 112px);
+  max-height: calc(100dvh - 112px);
   max-width: 360px;
   overflow: auto;
   padding: 22px;
@@ -1544,8 +1554,10 @@ h1 {
   .route-detail {
     bottom: 0;
     height: 100vh;
+    height: 100dvh;
     left: 0;
     max-height: 100vh;
+    max-height: 100dvh;
     max-width: 360px;
     right: auto;
     top: 0;
@@ -2235,7 +2247,7 @@ h1 {
     padding: 0;
     position: fixed;
     right: 12px;
-    top: 58px;
+    top: 12px;
     z-index: 7;
   }
 
@@ -2243,6 +2255,25 @@ h1 {
     height: 48px;
     border-radius: 24px;
     box-shadow: 0 2px 8px rgba(0, 0, 0, 0.22);
+    padding-right: 6px;
+  }
+
+  /* The wordmark lives in the search field on phones. */
+  .topbar .wordmark {
+    display: none;
+  }
+
+  .search-wordmark {
+    align-items: baseline;
+    background: #f3f5f8;
+    border-radius: 16px;
+    display: flex;
+    flex: none;
+    font-family: Manrope, sans-serif;
+    font-size: 15px;
+    letter-spacing: -0.4px;
+    line-height: 1;
+    padding: 8px 11px;
   }
 
   .filter-chips {
@@ -2683,4 +2714,10 @@ h1 {
   align-items: center;
   display: inline-flex;
   min-height: 24px;
+}
+
+@media (min-width: 701px) {
+  .search-wordmark {
+    display: none;
+  }
 }

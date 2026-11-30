@@ -131,6 +131,13 @@ export function RouteBrowser({ panelNode, copy, language, data, ui, actions }: R
             onChange={(event) => onUpdateFilter('search', event.target.value)}
             placeholder={copy.searchPlaceholder}
           />
+          {!filters.search && (
+            // The phone layout shows the wordmark inside the search field until a search starts.
+            <span className="search-wordmark" aria-hidden="true">
+              <span className="wordmark-bike">Bike</span>
+              <span className="wordmark-mapy">Mapy</span>
+            </span>
+          )}
         </label>
         <RouteFilters
           copy={copy}
