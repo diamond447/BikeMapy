@@ -186,7 +186,10 @@ def _unwrap_external_link(url: str) -> str:
         target = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode("utf-8")
     except (binascii.Error, UnicodeDecodeError):
         return url
-    return target if target.startswith(("http://", "https://")) else url
+    if not target.startswith(("http://", "https://")):
+        return url
+    # mtbiker encodes the link as it appears in the markup, query separators as "&amp;".
+    return target.replace("&amp;", "&")
 
 
 def _post_source_urls(base: str, node: Any) -> tuple[str, ...]:
@@ -505,7 +508,8 @@ class BeautifulSoupBikeForumParser(BikeForumParser):
         match = _MTBIKER_THREAD_PATH.fullmatch(urlparse(thread_url).path.rstrip("/"))
         external_id = f"mtbiker:{match.group(1)}" if match else ""
         posts: list[ParsedPost] = []
-        for node in soup.select("div.forum-comments-item[data-id]"):
+
+        def add_post(node: Any, content_node: Any, date_node: Any) -> None:
             post_id = str(node.get("data-id", ""))
             post_url = _absolute(url, str(node.get("data-url", "")))
             if not post_url or not _same_origin(url, post_url):
@@ -514,9 +518,6 @@ class BeautifulSoupBikeForumParser(BikeForumParser):
             author_url = _absolute(url, str(author_node.get("href", ""))) if author_node else ""
             if author_url and not _same_origin(url, author_url):
                 author_url = ""
-            content_node = node.select_one(".js-comment-content-wrap") or node.select_one(
-                ".forum-comments-item-body"
-            )
             posts.append(
                 ParsedPost(
                     url=post_url,
@@ -524,12 +525,26 @@ class BeautifulSoupBikeForumParser(BikeForumParser):
                     author=_text(author_node),
                     author_external_id=str(author_node.get("data-id", "")) if author_node else "",
                     author_url=author_url,
-                    posted_at=_mtbiker_posted_at(
-                        _text(node.select_one(".forum-comments-item-date"))
-                    ),
+                    posted_at=_mtbiker_posted_at(_text(date_node)),
                     content=_text(content_node),
                     source_urls=_post_source_urls(url, content_node or node),
                 )
+            )
+
+        # The thread's opening post sits above the replies in its own block.
+        opening = soup.select_one("div.topic-detail[data-id]")
+        if opening is not None:
+            add_post(
+                opening,
+                opening.select_one(".topic-content-inner") or opening.select_one(".topic-content"),
+                opening.select_one(".topic-top .text-small-xs"),
+            )
+        for node in soup.select("div.forum-comments-item[data-id]"):
+            add_post(
+                node,
+                node.select_one(".js-comment-content-wrap")
+                or node.select_one(".forum-comments-item-body"),
+                node.select_one(".forum-comments-item-date"),
             )
         next_node = next(
             (
