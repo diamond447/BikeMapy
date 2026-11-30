@@ -625,15 +625,15 @@ describe('BikeMapy route discovery', () => {
     await user.click(await screen.findByRole('button', { name: /south ridge loop/i }))
     await screen.findByRole('heading', { name: /south ridge loop/i })
     await waitFor(() => expect(beacon).toHaveBeenCalledTimes(1))
-    expect(beacon.mock.calls[0][1].toString()).toBe('event=route_detail_view')
+    expect(beacon.mock.calls[0][1].toString()).toBe(`event=route_detail_view&route=${route.id}`)
     fireEvent.click(screen.getByRole('link', { name: /open mapy\.com route/i }))
-    expect(beacon.mock.calls[1][1].toString()).toBe('event=original_source_click')
+    expect(beacon.mock.calls[1][1].toString()).toBe(`event=original_source_click&route=${route.id}`)
     expect(screen.getByRole('button', { name: /download gpx/i })).toBeDisabled()
 
     await user.click(screen.getByRole('button', { name: /close route details/i }))
     await user.click(await screen.findByRole('button', { name: /south ridge loop/i }))
     await waitFor(() => expect(beacon).toHaveBeenCalledTimes(3))
-    expect(beacon.mock.calls[2][1].toString()).toBe('event=route_detail_view')
+    expect(beacon.mock.calls[2][1].toString()).toBe(`event=route_detail_view&route=${route.id}`)
   })
 
   it('sends text and numeric filters and can clear them', async () => {

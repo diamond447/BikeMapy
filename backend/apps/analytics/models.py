@@ -26,3 +26,26 @@ class AnalyticsCounter(models.Model):
 
     def __str__(self) -> str:
         return f"{self.day}: {self.get_event_display()} ({self.count})"
+
+
+class RouteEventCounter(models.Model):
+    """A daily count of one event for one route: which routes interest people, not who."""
+
+    day = models.DateField()
+    route = models.ForeignKey(
+        "catalogue.Route", on_delete=models.CASCADE, related_name="event_counters"
+    )
+    event = models.CharField(max_length=32, choices=AnalyticsCounter.Event.choices)
+    count = models.PositiveBigIntegerField(default=0)
+
+    class Meta:
+        ordering = ["-day", "-count"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["day", "route", "event"], name="analytics_day_route_event_unique"
+            )
+        ]
+        indexes = [models.Index(fields=["event", "day"], name="analytics_route_event_day_idx")]
+
+    def __str__(self) -> str:
+        return f"{self.day}: {self.get_event_display()} of {self.route_id} ({self.count})"

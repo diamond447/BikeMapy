@@ -10,13 +10,16 @@ from .models import AnalyticsCounter
 
 
 class AnalyticsEventSerializer(serializers.Serializer):
-    """Accept only known event names and no other event metadata."""
+    """Accept a known event name and, optionally, the route it happened on; nothing else."""
 
     event = serializers.ChoiceField(choices=AnalyticsCounter.Event.choices)
+    route = serializers.UUIDField(required=False)
 
     def to_internal_value(self, data):  # type: ignore[no-untyped-def]
         if not isinstance(data, Mapping):
             raise serializers.ValidationError({"event": ["An object with an event is required."]})
-        if set(data) != {"event"}:
-            raise serializers.ValidationError({"event": ["Only the event field is accepted."]})
+        if "event" not in data or not set(data) <= {"event", "route"}:
+            raise serializers.ValidationError(
+                {"event": ["Only the event and route fields are accepted."]}
+            )
         return super().to_internal_value(data)

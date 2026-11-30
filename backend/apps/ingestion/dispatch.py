@@ -173,6 +173,42 @@ def dispatch_sources(source_ids: set[int] | list[int]) -> dict[str, int]:
     return {"queued": queued, "skipped": skipped}
 
 
+def queue_manual_retry(source_ids: set[int] | list[int]) -> dict[str, int]:
+    """Owner-requested retry of failed sources, past the automatic attempt limit.
+
+    Only queues the attempts: the periodic reconcile run sends them in its bounded
+    batches, so a large retry never runs inline in the admin request.
+    """
+
+    queued = 0
+    skipped = 0
+    for source_id in list(dict.fromkeys(source_ids)):
+        with transaction.atomic():
+            source = (
+                RouteSource.objects.select_for_update().select_related("route").get(pk=source_id)
+            )
+            latest = _latest_attempt(source.pk)
+            if not _eligible(source) or (
+                latest is not None
+                and latest.status
+                in {
+                    ExtractionStatus.QUEUED,
+                    ExtractionStatus.PROCESSING,
+                    ExtractionStatus.SUCCEEDED,
+                }
+            ):
+                skipped += 1
+                continue
+            ExtractionAttempt.objects.create(
+                source=source,
+                source_url=source.mapy_url,
+                status=ExtractionStatus.QUEUED,
+                attempt_number=(latest.attempt_number + 1) if latest else 1,
+            )
+            queued += 1
+    return {"queued": queued, "skipped": skipped}
+
+
 def reconcile_extraction_queue(*, limit: int = 100) -> dict[str, int | str]:
     """Retry bounded pending/failed dispatches without resetting history."""
 

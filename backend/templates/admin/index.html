@@ -1,6 +1,15 @@
 {% extends "admin/index.html" %}
 
 {% block content %}
+<div class="module" id="pipeline-link">
+  <table>
+    <caption>Pipeline</caption>
+    <tr>
+      <th scope="row"><a href="{% url 'owner_admin:pipeline' %}">Crawl, Mapy links, GPX import and route views</a></th>
+      <td>Progress, failure reasons and retries</td>
+    </tr>
+  </table>
+</div>
 <div class="module" id="deployment-mode">
   <table>
     <caption>Deployment</caption>

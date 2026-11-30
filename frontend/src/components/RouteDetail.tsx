@@ -232,7 +232,7 @@ export function RouteDetail({
                   className="detail-primary"
                   href={selectedRoute.gpx_download_url}
                   download
-                  onClick={() => trackProductEvent('gpx_download_click')}
+                  onClick={() => trackProductEvent('gpx_download_click', selectedRoute.id)}
                 >
                   <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
                     <path
@@ -263,7 +263,7 @@ export function RouteDetail({
                     target="_blank"
                     rel="noreferrer"
                     aria-label={copy.mapyLink}
-                    onClick={() => trackProductEvent('original_source_click')}
+                    onClick={() => trackProductEvent('original_source_click', selectedRoute.id)}
                   >
                     {copy.openInMapy}
                   </a>

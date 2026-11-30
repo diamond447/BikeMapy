@@ -142,9 +142,11 @@ export interface paths {
 export type webhooks = Record<string, never>
 export interface components {
   schemas: {
-    /** @description Accept only known event names and no other event metadata. */
+    /** @description Accept a known event name and, optionally, the route it happened on; nothing else. */
     AnalyticsEvent: {
       event: components['schemas']['EventEnum']
+      /** Format: uuid */
+      route?: string
     }
     Category: {
       slug: string

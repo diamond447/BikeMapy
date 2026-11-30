@@ -7,6 +7,7 @@ from django.contrib.admin import AdminSite
 from django.core.cache import cache
 from django.http import HttpRequest, HttpResponseForbidden
 from django.template.response import TemplateResponse
+from django.urls import URLPattern, URLResolver, path
 
 from .authorization import is_owner
 
@@ -34,6 +35,19 @@ class OwnerAdminSite(AdminSite):
         self, request: HttpRequest, extra_context: dict[str, Any] | None = None
     ) -> TemplateResponse:
         return super().index(request, {**(extra_context or {}), "deployment": deployment_mode()})
+
+    def get_urls(self) -> list[URLResolver | URLPattern]:
+        from apps.ingestion.admin_views import pipeline_view, requeue_group_view
+
+        return [
+            path("pipeline/", self.admin_view(pipeline_view), name="pipeline"),  # type: ignore[no-untyped-call]
+            path(
+                "pipeline/requeue/<str:key>/",
+                self.admin_view(requeue_group_view),  # type: ignore[no-untyped-call]
+                name="pipeline_requeue",
+            ),
+            *super().get_urls(),
+        ]
 
     def has_permission(self, request: HttpRequest) -> bool:
         return bool(is_owner(request.user, request))

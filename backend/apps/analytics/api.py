@@ -17,7 +17,9 @@ from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from .models import AnalyticsCounter
+from apps.catalogue.models import Route
+
+from .models import AnalyticsCounter, RouteEventCounter
 from .serializers import AnalyticsEventSerializer
 from .throttling import AnalyticsEventThrottle
 
@@ -57,4 +59,11 @@ class AnalyticsEventView(APIView):
             day=timezone.localdate(), event=event, defaults={"count": 0}
         )
         AnalyticsCounter.objects.filter(pk=counter.pk).update(count=F("count") + 1)
+        route_id = serializer.validated_data.get("route")
+        # Unknown route ids are ignored rather than stored, so the table only holds real routes.
+        if route_id is not None and Route.objects.filter(pk=route_id).exists():
+            route_counter, _ = RouteEventCounter.objects.get_or_create(
+                day=timezone.localdate(), route_id=route_id, event=event, defaults={"count": 0}
+            )
+            RouteEventCounter.objects.filter(pk=route_counter.pk).update(count=F("count") + 1)
         return Response(status=status.HTTP_202_ACCEPTED)
