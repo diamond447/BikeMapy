@@ -80,7 +80,8 @@ function App() {
   const isMobileViewport = typeof window !== 'undefined' && window.innerWidth <= 700
   const [panelOpen, setPanelOpen] = useState(!isMobileViewport)
   const [mobileSheetPosition, setMobileSheetPosition] = useState<'collapsed' | 'half' | 'full'>(
-    isMobileViewport ? 'collapsed' : 'full',
+    // A shared route link opens with its detail showing.
+    isMobileViewport ? (initial.routeId ? 'half' : 'collapsed') : 'full',
   )
   const [hoveredRouteId, setHoveredRouteId] = useState<string | null>(null)
   const [mapReady, setMapReady] = useState(false)
@@ -264,6 +265,12 @@ function App() {
       pendingRouteListFocusRef.current = null
       setOverlap(ids)
       setSelectedId(ids[0])
+      if (window.innerWidth <= 700) {
+        // A route tapped on the phone map opens its detail half way up, over the map.
+        setPanelOpen(false)
+        setMobilePanelHeight(null)
+        setMobileSheetPosition('half')
+      }
       writeUrl(filtersRef.current, viewRef.current, ids[0], 'push', viewportOnlyRef.current)
     },
     onHover: setHoveredRouteId,
@@ -410,8 +417,8 @@ function App() {
             mobileSheetPosition === 'collapsed'
               ? '84px'
               : mobileSheetPosition === 'half'
-                ? '50vh'
-                : '82vh',
+                ? '50dvh'
+                : '82dvh',
         } as CSSProperties
       }
     >

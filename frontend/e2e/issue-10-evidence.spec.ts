@@ -176,3 +176,24 @@ test('captures unobscured mobile selection and the return-to-list flow', async (
   await page.getByRole('button', { name: /show routes/i }).click()
   await expect(page.getByRole('button', { name: /south moravia ridge ride/i })).toBeVisible()
 })
+
+test('a route tapped on the phone map opens its detail half way up', async ({ page }) => {
+  await installEvidenceFixtures(page)
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto('/')
+  await expect(page.locator('.map-canvas')).toHaveAttribute('data-map-ready', 'true')
+  await expect(page.locator('.search-wordmark')).toBeVisible()
+  await page.waitForTimeout(1000)
+  const box = await page.locator('.map-canvas').boundingBox()
+  if (!box) throw new Error('Map canvas is not measurable')
+  await page.mouse.click(box.x + box.width / 2 + 6, box.y + box.height / 2 + 6)
+  await expect(page.getByTestId('sheet-position')).toHaveAttribute('data-position', 'half')
+  await expect(page.locator('.route-sheet .route-detail h2')).toBeVisible()
+  await page
+    .getByRole('button', { name: /back to results/i })
+    .first()
+    .click()
+  // The wordmark in the search field gives way once a search starts.
+  await page.getByRole('searchbox').fill('brno')
+  await expect(page.locator('.search-wordmark')).toHaveCount(0)
+})
