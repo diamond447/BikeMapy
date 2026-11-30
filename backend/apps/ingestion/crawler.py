@@ -234,6 +234,8 @@ def _same_origin(base: str, target: str) -> bool:
         return False
 
 
+MAX_SOURCE_URL_LENGTH = RouteSource._meta.get_field("mapy_url").max_length or 2000
+
 # Single-segment /forum/<x> paths that are forum pages or actions, not threads.
 FORUM_RESERVED_SLUGS = frozenset(
     {"kategorie", "prehled", "pridat-tema", "pridat-prispevek", "nahlasit-prispevek", "tema"}
@@ -1159,6 +1161,10 @@ def import_thread(
         for source_url in post_data.source_urls:
             if source_url in denied_source_urls:
                 result.denied += 1
+                continue
+            if len(source_url) > MAX_SOURCE_URL_LENGTH:
+                # One overlong link must not cost the page its other posts and links.
+                result.errors.append(f"Mapy link longer than {MAX_SOURCE_URL_LENGTH} characters")
                 continue
             source = RouteSource.objects.select_related("route").filter(mapy_url=source_url).first()
             if source is None:

@@ -190,7 +190,7 @@ class ExtractionAttempt(models.Model):
         blank=True,
         null=True,
     )
-    source_url = models.URLField(max_length=1000)
+    source_url = models.URLField(max_length=2000)
     status = models.CharField(
         max_length=20, choices=ExtractionStatus.choices, default=ExtractionStatus.QUEUED
     )

@@ -1321,3 +1321,25 @@ def test_a_malformed_link_does_not_lose_the_rest_of_the_page() -> None:
         page, "https://www.bike-forum.cz/forum/vlakno-s-rozbitym-odkazem"
     )
     assert [post.source_urls for post in parsed.posts] == [("https://mapy.cz/s/after-broken",)]
+
+
+def test_long_planned_route_links_are_stored_and_overlong_ones_skipped() -> None:
+    # A planned route with many waypoints runs past 1000 characters.
+    long_route = "https://mapy.cz/turisticka?planovani-trasy&rc=" + "9qkmAxUlGU" * 140
+    overlong = "https://mapy.cz/turisticka?vlastni-body&ut=" + "bod" * 700
+    page = (
+        "<html><head><title>Vlákno</title></head><body><h1>Vlákno</h1>"
+        f'<article data-post-id="1"><a href="{long_route}">trasa</a>'
+        f'<a href="{overlong}">body</a><a href="https://mapy.cz/s/short">krátká</a>'
+        "</article></body></html>"
+    )
+    result = import_thread(
+        BeautifulSoupBikeForumParser().parse(page, "https://www.bike-forum.cz/forum/dlouhe")
+    )
+    assert 1000 < len(long_route) <= 2000 < len(overlong)
+    assert set(RouteSource.objects.values_list("mapy_url", flat=True)) == {
+        long_route,
+        "https://mapy.cz/s/short",
+    }
+    assert result.errors == ["Mapy link longer than 2000 characters"]
+    assert ForumThread.objects.count() == ForumPost.objects.count() == 1
