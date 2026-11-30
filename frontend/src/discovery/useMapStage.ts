@@ -95,9 +95,8 @@ type MapStageOptions = {
   selected: SpatialRoute | null
   selectedId: string | null
   hoveredRouteId: string | null
-  panelOpen: boolean
-  mobilePanelHeight: number | null
-  mobileDetailHeight: number | null
+  /** Height of the phone bottom sheet once it settles. */
+  mobileSheetHeight: number
   mapRetry: number
   /** Share (0–1) of the selected route under the elevation profile pointer. */
   profileCursor: number | null
@@ -115,9 +114,7 @@ export function useMapStage({
   selected,
   selectedId,
   hoveredRouteId,
-  panelOpen,
-  mobilePanelHeight,
-  mobileDetailHeight,
+  mobileSheetHeight,
   mapRetry,
   profileCursor,
   copy,
@@ -562,13 +559,12 @@ export function useMapStage({
         const mobile = window.innerWidth <= 700
         const reducedMotion =
           window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false
-        const mobileSheetHeight = mobilePanelHeight ?? (panelOpen ? window.innerHeight * 0.67 : 84)
-        const mobileDetailOffset = mobileDetailHeight ?? 150
+        // Fit the route above the sheet; a sheet pulled up high leaves the route behind it.
         const padding = mobile
           ? {
               top: 80,
               right: 24,
-              bottom: mobileSheetHeight + mobileDetailOffset + 24,
+              bottom: Math.min(mobileSheetHeight, window.innerHeight * 0.5) + 24,
               left: 24,
             }
           : { top: 120, right: 90, bottom: 100, left: 90 }
@@ -600,7 +596,7 @@ export function useMapStage({
     }
     // mapNode is a stable DOM ref owned by the composition layer.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mapReady, mobileDetailHeight, mobilePanelHeight, panelOpen, selected])
+  }, [mapReady, mobileSheetHeight, selected])
 
   useEffect(() => {
     const map = mapRef.current

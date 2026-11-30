@@ -1004,9 +1004,18 @@ describe('BikeMapy route discovery', () => {
     await waitFor(() => expect(MockMap.last?.fitBounds).toHaveBeenCalled())
     const sheetToggle = screen.getByRole('button', { name: /hide routes/i })
     expect(sheetToggle).toBeDisabled()
-    const collapsedCall = MockMap.last?.fitBounds.mock.calls.at(-1)
-    expect(collapsedCall?.[1].padding.bottom).toBe(84 + 150 + 24)
-    expect(80 + Number(collapsedCall?.[1].padding.bottom)).toBeLessThan(844)
+    // The detail fills the sheet; the route is framed in the map above at most half the screen.
+    const openCall = MockMap.last?.fitBounds.mock.calls.at(-1)
+    expect(openCall?.[1].padding.bottom).toBe(844 * 0.5 + 24)
+    expect(80 + Number(openCall?.[1].padding.bottom)).toBeLessThan(844)
+    // Folding the detail keeps the route selected and frames it above the collapsed sheet.
+    await user.click(screen.getByRole('button', { name: /collapse panel/i }))
+    expect(screen.getByRole('heading', { name: /south ridge loop/i })).toBeInTheDocument()
+    await waitFor(() =>
+      expect(MockMap.last?.fitBounds.mock.calls.at(-1)?.[1].padding.bottom).toBe(84 + 24),
+    )
+    await user.click(screen.getByRole('button', { name: /expand panel/i }))
+    expect(screen.getByTestId('sheet-position')).toHaveAttribute('data-position', 'half')
 
     await user.click(screen.getByRole('button', { name: /close route details/i }))
     expect(screen.getByRole('button', { name: /show routes/i })).toBeEnabled()
@@ -1017,7 +1026,7 @@ describe('BikeMapy route discovery', () => {
     await waitFor(() => {
       const commonPhoneCall = MockMap.last?.fitBounds.mock.calls.at(-1)
       const bottom = Number(commonPhoneCall?.[1].padding.bottom)
-      expect(bottom).toBe(84 + 150 + 24)
+      expect(bottom).toBe(667 * 0.5 + 24)
       expect(80 + bottom).toBeLessThan(667)
     })
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: originalWidth })

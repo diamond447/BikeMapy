@@ -29,6 +29,8 @@ export const translations = {
     routeCount: (count: number) =>
       `${new Intl.NumberFormat('en-GB').format(count)} ${count === 1 ? 'route' : 'routes'}`,
     hidePanel: 'Hide panel',
+    expandSheet: 'Expand panel',
+    collapseSheet: 'Collapse panel',
     showPanel: 'Show panel',
     openInMapy: 'Open in Mapy.com',
     forumSource: 'Source on Bike-Forum',
@@ -190,6 +192,8 @@ export const translations = {
     routeCount: (count: number) =>
       `${new Intl.NumberFormat('cs-CZ').format(count)} ${count === 1 ? 'trasa' : count >= 2 && count <= 4 ? 'trasy' : 'tras'}`,
     hidePanel: 'Skrýt panel',
+    expandSheet: 'Rozbalit panel',
+    collapseSheet: 'Sbalit panel',
     showPanel: 'Zobrazit panel',
     openInMapy: 'Otevřít v Mapy.com',
     forumSource: 'Zdroj na Bike-Forum',
