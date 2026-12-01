@@ -2786,3 +2786,32 @@ h1 {
     transition: none;
   }
 }
+
+/* The detail's footer ends the scrolling content, full width, below everything else. */
+.detail-body > .app-footer {
+  flex: none;
+  margin: auto -16px -18px;
+  max-height: none;
+  overflow: visible;
+  position: static;
+}
+
+@media (max-width: 700px) {
+  /* Compact chips, and a fade at the right edge that shows the row goes on. */
+  .filter-chips {
+    gap: 6px;
+    mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+    padding-right: 24px;
+  }
+
+  .filter-chip {
+    font-size: 13px;
+    height: 32px;
+    padding: 0 11px;
+  }
+}
+
+/* With "only in map view" on, the list heading already counts the routes in view. */
+.map-status:empty {
+  display: none;
+}

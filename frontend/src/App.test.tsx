@@ -71,7 +71,7 @@ vi.mock('maplibre-gl', () => ({
 
 import type { components } from './api/generated/schema'
 import { apiClient } from './api/client'
-import { categoriesEnabled, writeUrl } from './discovery/state'
+import { STORAGE_KEY, categoriesEnabled, writeUrl } from './discovery/state'
 import App from './App'
 
 const route: components['schemas']['Route'] = {
@@ -841,15 +841,12 @@ describe('BikeMapy route discovery', () => {
     render(<App />)
 
     await waitFor(() => {
-      const saved = JSON.parse(localStorage.getItem('bikemapy:discovery-state') ?? '{}') as Record<
-        string,
-        unknown
-      >
+      const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}') as Record<string, unknown>
       expect(saved).toEqual(
         expect.objectContaining({
           filters: expect.any(Object),
           routeId: null,
-          viewportOnly: false,
+          viewportOnly: true,
         }),
       )
       expect(saved).not.toHaveProperty('view')
@@ -876,9 +873,11 @@ describe('BikeMapy route discovery', () => {
     window.history.pushState({}, '', '/?lng=18&lat=50&z=10')
     window.dispatchEvent(new PopStateEvent('popstate'))
     expect(MockMap.last?.jumpTo).toHaveBeenCalledWith({ center: [18, 50], zoom: 10 })
+    // "Only in map view" is on by default; turning it off is written to the URL.
     const viewportToggle = await screen.findByRole('checkbox', { name: /only in map view/i })
+    expect(viewportToggle).toBeChecked()
     await userEvent.click(viewportToggle)
-    expect(window.location.search).toContain('inview=1')
+    expect(window.location.search).toContain('inview=0')
   })
 
   it('sends catalogue filters to the map and bounds to current-viewport lists', async () => {
@@ -1002,13 +1001,16 @@ describe('BikeMapy route discovery', () => {
     render(<App />)
     await user.click(await screen.findByRole('button', { name: /south ridge loop/i }))
     await waitFor(() => expect(MockMap.last?.fitBounds).toHaveBeenCalled())
-    const sheetToggle = screen.getByRole('button', { name: /hide routes/i })
+    // A route picked from the list opens half way up, the route framed above it.
+    expect(screen.getByTestId('sheet-position')).toHaveAttribute('data-position', 'half')
+    const sheetToggle = screen.getByRole('button', { name: /expand routes/i })
     expect(sheetToggle).toBeDisabled()
-    // The detail fills the sheet; the route is framed in the map above at most half the screen.
     const openCall = MockMap.last?.fitBounds.mock.calls.at(-1)
     expect(openCall?.[1].padding.bottom).toBe(844 * 0.5 + 24)
     expect(80 + Number(openCall?.[1].padding.bottom)).toBeLessThan(844)
     // Folding the detail keeps the route selected and frames it above the collapsed sheet.
+    await user.click(screen.getByRole('button', { name: /expand panel/i }))
+    expect(screen.getByTestId('sheet-position')).toHaveAttribute('data-position', 'full')
     await user.click(screen.getByRole('button', { name: /collapse panel/i }))
     expect(screen.getByRole('heading', { name: /south ridge loop/i })).toBeInTheDocument()
     await waitFor(() =>
@@ -1150,7 +1152,8 @@ describe('BikeMapy route discovery', () => {
     mockApi(true)
     render(<App />)
     expect(await screen.findByLabelText('Category')).toBeInTheDocument()
-    expect(screen.getAllByText('Gravel').length).toBeGreaterThan(0)
+    // The list loads once the map reports its bounds.
+    expect((await screen.findAllByText('Gravel')).length).toBeGreaterThan(0)
     expect(screen.queryByText(/coming soon/i)).not.toBeInTheDocument()
     vi.unstubAllEnvs()
   })
@@ -1179,9 +1182,10 @@ describe('BikeMapy route discovery', () => {
     expect(section).toBeTruthy()
     const text = section?.textContent ?? ''
     expect(text.indexOf('South ridge loop')).toBeLessThan(text.indexOf('Distance'))
-    expect(text.indexOf('Distance')).toBeLessThan(text.indexOf('Elevation profile'))
-    expect(text.indexOf('Elevation profile')).toBeLessThan(text.indexOf('Share route'))
-    expect(text.indexOf('Share route')).toBeLessThan(text.indexOf('Source on Bike-Forum'))
+    // The actions sit right under the figures, above the profile.
+    expect(text.indexOf('Distance')).toBeLessThan(text.indexOf('Share route'))
+    expect(text.indexOf('Share route')).toBeLessThan(text.indexOf('Elevation profile'))
+    expect(text.indexOf('Elevation profile')).toBeLessThan(text.indexOf('Source on Bike-Forum'))
     expect(text.indexOf('Source on Bike-Forum')).toBeLessThan(text.indexOf('Report a problem'))
     // Kilometres, as in the route list, and a profile stretched to the full width.
     expect(text).toContain('42.0 km')

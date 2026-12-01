@@ -48,31 +48,25 @@ async function installFixtures(page: Page) {
       return route.fulfill(
         json({ id: routeId, slug: 'large-route', title: 'Large route', geometry: largeGeometry }),
       )
-    return route.fulfill(
-      json({
-        count: 1,
-        next: null,
-        previous: null,
-        results: [
-          {
-            id: routeId,
-            slug: 'large-route',
-            title: 'Large route',
-            categories: [],
-            distance_m: null,
-            ascent_m: null,
-            descent_m: null,
-            loop_status: 'unknown',
-            source_status: 'unknown',
-            sources: [],
-            variants: [],
-            geometry: null,
-            created_at: '2026-01-01T00:00:00Z',
-            updated_at: '2026-01-01T00:00:00Z',
-          },
-        ],
-      }),
-    )
+    const largeRoute = {
+      id: routeId,
+      slug: 'large-route',
+      title: 'Large route',
+      categories: [],
+      distance_m: null,
+      ascent_m: null,
+      descent_m: null,
+      loop_status: 'unknown',
+      source_status: 'unknown',
+      sources: [],
+      variants: [],
+      geometry: null,
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    }
+    // The route's own record, as the API returns it; the list holds the same summary.
+    if (/\/routes\/[^/]+\/$/.test(pathname)) return route.fulfill(json(largeRoute))
+    return route.fulfill(json({ count: 1, next: null, previous: null, results: [largeRoute] }))
   })
 }
 

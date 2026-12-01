@@ -209,35 +209,7 @@ export function RouteDetail({
             ))}
           </dl>
         )}
-        {selectedRoute?.elevation_profile && (
-          <ElevationProfile
-            points={selectedRoute.elevation_profile}
-            copy={copy}
-            language={language}
-            onHover={onProfileHover}
-          />
-        )}
-        {categoriesEnabled && selectedRoute && selectedRoute.categories.length > 0 && (
-          <ul className="detail-categories" aria-label={copy.category}>
-            {selectedRoute.categories.map((category) => (
-              <li key={category.slug}>{category.name}</li>
-            ))}
-          </ul>
-        )}
-        {selectedRoute?.reviewed && (
-          <p className="reviewed-disclaimer">{copy.reviewedDisclaimer}</p>
-        )}
-        {status && <p className="detail-source">{status}</p>}
-        {selectedMetadataError && (
-          <button type="button" className="detail-retry" onClick={onRetryMetadata}>
-            {copy.retryDetails}
-          </button>
-        )}
-        {selectedGeometryError && (
-          <button type="button" className="detail-retry" onClick={onRetryGeometry}>
-            {copy.retryGeometry}
-          </button>
-        )}
+        {/* The main actions come right under the figures, not below the profile. */}
         {selectedRoute && (
           <>
             <div className="detail-actions">
@@ -297,6 +269,39 @@ export function RouteDetail({
             {selectedRoute.gpx_download_url === null && (
               <p className="gpx-notice">{copy.gpxUnavailable}</p>
             )}
+          </>
+        )}
+        {selectedRoute?.elevation_profile && (
+          <ElevationProfile
+            points={selectedRoute.elevation_profile}
+            copy={copy}
+            language={language}
+            onHover={onProfileHover}
+          />
+        )}
+        {categoriesEnabled && selectedRoute && selectedRoute.categories.length > 0 && (
+          <ul className="detail-categories" aria-label={copy.category}>
+            {selectedRoute.categories.map((category) => (
+              <li key={category.slug}>{category.name}</li>
+            ))}
+          </ul>
+        )}
+        {selectedRoute?.reviewed && (
+          <p className="reviewed-disclaimer">{copy.reviewedDisclaimer}</p>
+        )}
+        {status && <p className="detail-source">{status}</p>}
+        {selectedMetadataError && (
+          <button type="button" className="detail-retry" onClick={onRetryMetadata}>
+            {copy.retryDetails}
+          </button>
+        )}
+        {selectedGeometryError && (
+          <button type="button" className="detail-retry" onClick={onRetryGeometry}>
+            {copy.retryGeometry}
+          </button>
+        )}
+        {selectedRoute && (
+          <>
             <RouteSources route={selectedRoute} copy={copy} language={language} />
             {reportsEnabled && (
               <button
@@ -310,8 +315,9 @@ export function RouteDetail({
             )}
           </>
         )}
+        {/* At the end of the scrolling content, so it never covers the route. */}
+        <SidebarFooter copy={copy} language={language} onToggleLanguage={onToggleLanguage} />
       </div>
-      <SidebarFooter copy={copy} language={language} onToggleLanguage={onToggleLanguage} />
     </section>
   )
 }

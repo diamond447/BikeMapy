@@ -11,7 +11,16 @@ export const DEFAULT_FILTERS: Filters = {
   min_ascent_m: '',
   max_ascent_m: '',
 }
-export const STORAGE_KEY = 'bikemapy:discovery-state'
+/** What a first visit shows: routes of at least 5 km. Clearing it is remembered in the URL. */
+export const INITIAL_FILTERS: Filters = { ...DEFAULT_FILTERS, min_distance_m: '5000' }
+// v2: the 5 km default and "only in map view" would not reach visitors with an older save.
+export const STORAGE_KEY = 'bikemapy:discovery-state:v2'
+
+export function filtersChanged(filters: Filters): boolean {
+  return (Object.keys(INITIAL_FILTERS) as (keyof Filters)[]).some(
+    (key) => filters[key] !== INITIAL_FILTERS[key],
+  )
+}
 
 export function categoriesEnabled(): boolean {
   return import.meta.env.VITE_ENABLE_CATEGORIES === 'true'
@@ -59,8 +68,14 @@ export function parseState(): DiscoveryState {
     filters: (Object.keys(DEFAULT_FILTERS) as (keyof Filters)[]).reduce(
       (result, key) => ({
         ...result,
-        [key]:
-          params.get(aliases[key]) ?? (hasExplicitUrlState ? '' : (saved.filters?.[key] ?? '')),
+        // "0" in the URL is a filter the visitor cleared on purpose.
+        [key]: (() => {
+          const raw = params.get(aliases[key])
+          if (raw !== null) return raw === '0' && INITIAL_FILTERS[key] ? '' : raw
+          return hasExplicitUrlState
+            ? INITIAL_FILTERS[key]
+            : (saved.filters?.[key] ?? INITIAL_FILTERS[key])
+        })(),
       }),
       { ...DEFAULT_FILTERS },
     ),
@@ -70,9 +85,11 @@ export function parseState(): DiscoveryState {
       zoom: number('z', DEFAULT_VIEW.zoom),
       bounds,
     },
-    routeId: params.get('route') ?? (hasExplicitUrlState ? null : (saved.routeId ?? null)),
+    // A route opens only from a link: coming back to the site starts at the map.
+    routeId: params.get('route'),
     viewportOnly:
-      params.get('inview') === '1' || (!hasExplicitUrlState && saved.viewportOnly === true),
+      params.get('inview') === '1' ||
+      (params.get('inview') !== '0' && (hasExplicitUrlState || saved.viewportOnly !== false)),
   }
 }
 
@@ -81,7 +98,7 @@ export function writeUrl(
   view: ViewState,
   routeId: string | null,
   mode: 'push' | 'replace',
-  viewportOnly = false,
+  viewportOnly = true,
   routeSlug?: string | null,
 ) {
   const params = new URLSearchParams()
@@ -96,7 +113,8 @@ export function writeUrl(
     max_ascent_m: 'emax',
   }
   ;(Object.keys(aliases) as (keyof Filters)[]).forEach((key) => {
-    if (filters[key]) params.set(aliases[key], filters[key])
+    // Defaults stay out of the URL; a cleared default is written as "0".
+    if (filters[key] !== INITIAL_FILTERS[key]) params.set(aliases[key], filters[key] || '0')
   })
   params.set('lng', view.longitude.toFixed(4))
   params.set('lat', view.latitude.toFixed(4))
@@ -109,7 +127,7 @@ export function writeUrl(
   }
   if (routeId) params.set('route', routeId)
   if (routeId && routeSlug) params.set('slug', routeSlug)
-  if (viewportOnly) params.set('inview', '1')
+  if (!viewportOnly) params.set('inview', '0')
   const query = params.toString()
   const url = `${window.location.pathname}${query ? `?${query}` : ''}`
   window.history[mode === 'push' ? 'pushState' : 'replaceState'](

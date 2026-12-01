@@ -98,7 +98,12 @@ export function useRouteList(
     requestControllerRef.current = null
   }, [filters])
 
+  // "Only in map view" waits for the map to report its bounds instead of first
+  // loading the whole catalogue and replacing it a moment later.
+  const waitingForBounds = viewportOnly && !view.bounds
+
   useEffect(() => {
+    if (waitingForBounds) return
     const requestId = ++requestIdRef.current
     const controller = new AbortController()
     requestControllerRef.current?.abort()
@@ -160,7 +165,14 @@ export function useRouteList(
       controller.abort()
       if (requestControllerRef.current === controller) requestControllerRef.current = null
     }
-  }, [copy.incompleteResults, copy.unavailable, debouncedFilters.revision, query, retryToken])
+  }, [
+    copy.incompleteResults,
+    copy.unavailable,
+    debouncedFilters.revision,
+    query,
+    retryToken,
+    waitingForBounds,
+  ])
 
   const loadMore = useCallback(() => {
     const pagination = paginationRef.current
