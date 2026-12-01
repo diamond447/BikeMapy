@@ -106,6 +106,8 @@ class ParsedThread:
     thread_urls: tuple[str, ...] = ()
     # Further listing pages to walk, such as the forum's category pages.
     listing_urls: tuple[str, ...] = ()
+    # mtbiker.cz posts whose collapsed replies are fetched separately.
+    reply_urls: tuple[str, ...] = ()
     page_kind: PageKind = PageKind.THREAD
 
 
@@ -245,6 +247,8 @@ FORUM_TIMEZONE = ZoneInfo("Europe/Prague")
 
 # mtbiker.cz, where Bike-Forum moved many threads: /forum/<category>/<slug>--<id>[/page-<n>]
 _MTBIKER_THREAD_PATH = re.compile(r"/forum/[^/]+/[^/]+--([0-9]+)(?:/page-[0-9]+)?")
+# A post's own URL; asked for as the page script does, it returns the post with all its replies.
+_MTBIKER_REPLIES_PATH = re.compile(r"/forum/[^/]+/[^/]+--([0-9]+)/p([0-9]+)")
 
 
 def _is_mtbiker(url: str) -> bool:
@@ -271,11 +275,21 @@ def _is_thread_url(url: str) -> bool:
     )
 
 
+def _is_mtbiker_replies(url: str) -> bool:
+    """A post's replies on mtbiker.cz, which the thread page leaves collapsed."""
+
+    try:
+        path = urlparse(url).path.rstrip("/")
+    except ValueError:
+        return False
+    return _is_mtbiker(url) and bool(_MTBIKER_REPLIES_PATH.fullmatch(path))
+
+
 def _mtbiker_thread_url(url: str) -> str:
-    """The thread's first page: no /page-<n>, query or fragment, so every page maps to it."""
+    """The thread's first page: no /page-<n>, post, query or fragment, so every page maps to it."""
 
     parsed = urlparse(url)
-    path = re.sub(r"/page-[0-9]+/?$", "", parsed.path)
+    path = re.sub(r"/(?:page-|p)[0-9]+/?$", "", parsed.path)
     return urlunparse(parsed._replace(path=path, params="", query="", fragment=""))
 
 
@@ -508,11 +522,16 @@ class BeautifulSoupBikeForumParser(BikeForumParser):
         )
 
     def _parse_mtbiker(self, soup: Any, url: str) -> ParsedThread:
-        """A thread Bike-Forum moved to mtbiker.cz: posts and the next page, nothing else."""
+        """A thread Bike-Forum moved to mtbiker.cz: posts, collapsed replies and the next page.
+
+        A replies URL returns a bare fragment (the post and all its replies) without a title;
+        its posts belong to the thread, whose title is kept.
+        """
 
         thread_url = _mtbiker_thread_url(url)
-        title = _text(soup.select_one("h1")) or _text(soup.title)
-        if not title:
+        replies_page = _is_mtbiker_replies(url)
+        title = "" if replies_page else _text(soup.select_one("h1")) or _text(soup.title)
+        if not title and not replies_page:
             raise CrawlError(f"No thread title found in {url}")
         match = _MTBIKER_THREAD_PATH.fullmatch(urlparse(thread_url).path.rstrip("/"))
         external_id = f"mtbiker:{match.group(1)}" if match else ""
@@ -548,6 +567,7 @@ class BeautifulSoupBikeForumParser(BikeForumParser):
                 opening.select_one(".topic-content-inner") or opening.select_one(".topic-content"),
                 opening.select_one(".topic-top .text-small-xs"),
             )
+        reply_urls: list[str] = []
         for node in soup.select("div.forum-comments-item[data-id]"):
             add_post(
                 node,
@@ -555,6 +575,9 @@ class BeautifulSoupBikeForumParser(BikeForumParser):
                 or node.select_one(".forum-comments-item-body"),
                 node.select_one(".forum-comments-item-date"),
             )
+            replies_url = _mtbiker_collapsed_replies(soup, node, url)
+            if replies_url:
+                reply_urls.append(replies_url)
         next_node = next(
             (
                 anchor
@@ -575,8 +598,28 @@ class BeautifulSoupBikeForumParser(BikeForumParser):
             external_id=external_id,
             posts=tuple(posts),
             next_url=next_url,
+            reply_urls=tuple(dict.fromkeys(reply_urls)),
             page_kind=PageKind.THREAD,
         )
+
+
+def _mtbiker_collapsed_replies(soup: Any, node: Any, url: str) -> str:
+    """The URL that loads a post's replies, when the page shows them only as a count."""
+
+    expander = node.select_one("a.js-expand-replies[href]")
+    if expander is None:
+        return ""
+    count = re.match(r"\s*([0-9]+)", _text(expander.select_one(".js-replies-count") or expander))
+    if not count or int(count.group(1)) == 0:
+        return ""
+    container = soup.find(id=f"replies{node.get('data-id', '')}")
+    if container is not None and container.select_one(".forum-comments-item"):
+        return ""  # already on the page
+    candidate = _absolute(url, str(expander.get("href", ""))).split("#", 1)[0]
+    candidate = candidate.split("?", 1)[0]
+    if _same_origin(url, candidate) and _is_mtbiker_replies(candidate):
+        return candidate
+    return ""
 
 
 class LxmlBikeForumParser(BeautifulSoupBikeForumParser):
@@ -829,6 +872,9 @@ class HttpxPageFetcher(PageFetcher):
                 from_cache=True,
             )
         headers: dict[str, str] = {"User-Agent": str(self.user_agent), "Accept": "text/html"}
+        if _is_mtbiker_replies(url):
+            # The page script's request: mtbiker.cz answers it with the post and its replies.
+            headers["X-Requested-With"] = "XMLHttpRequest"
         if cached and cached.etag:
             headers["If-None-Match"] = cached.etag
         if cached and cached.last_modified:
@@ -1089,7 +1135,8 @@ def import_thread(
             external_id=thread_data.external_id,
             locality=thread_data.locality,
         )
-    if (
+    # A page without a title (mtbiker.cz replies) adds posts and leaves the thread as it is.
+    if thread_data.title and (
         thread.title != thread_data.title
         or thread.external_id != thread_data.external_id
         or thread.locality != thread_data.locality
@@ -1502,6 +1549,7 @@ def run_crawl(
                             else []
                         )
                         + ([parsed.next_url] if parsed.next_url else [])
+                        + list(parsed.reply_urls)
                     )
                     _enqueue(task, discovered)
                     next_work = (

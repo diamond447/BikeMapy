@@ -230,6 +230,82 @@ def test_mapy_source_hosts_match_what_the_gpx_import_accepts(url: str, accepted:
     assert bool(parsed.posts[0].source_urls) is accepted
 
 
+MTBIKER_COLLAPSED = (
+    Path(__file__).parent / "fixtures" / "mtbiker_2026_thread_collapsed.html"
+).read_text()
+MTBIKER_REPLIES = (Path(__file__).parent / "fixtures" / "mtbiker_2026_replies.html").read_text()
+COLLAPSED_URL = "https://www.mtbiker.cz/forum/mtb-akce-vyjezdy/bikepacking-na-zkousku--50100"
+
+
+def test_mtbiker_thread_lists_only_collapsed_replies_to_fetch() -> None:
+    thread = BeautifulSoupBikeForumParser().parse(MTBIKER_COLLAPSED, f"{COLLAPSED_URL}/page-9")
+    assert thread.title == "Bikepacking na zkoušku"
+    # A post with "0 odpovědí" has nothing to load; the arrow to page 10 is disabled text-less.
+    assert thread.reply_urls == (f"{COLLAPSED_URL}/p2700001",)
+    assert thread.next_url == ""
+
+
+def test_mtbiker_replies_fragment_adds_every_reply_to_the_thread() -> None:
+    replies = BeautifulSoupBikeForumParser().parse(MTBIKER_REPLIES, f"{COLLAPSED_URL}/p2700001")
+    assert replies.page_kind == PageKind.THREAD
+    assert replies.url == COLLAPSED_URL
+    assert replies.title == ""
+    assert replies.external_id == "mtbiker:50100"
+    # The whole tree comes at once, so nothing more is left to load.
+    assert replies.reply_urls == ()
+    assert [post.external_id for post in replies.posts] == ["2700001", "2700002", "2700003"]
+    reply = replies.posts[1]
+    assert reply.url == f"{COLLAPSED_URL}/p2700002"
+    assert reply.author == "etapista"
+    assert reply.posted_at == datetime(2023, 9, 28, 19, 5, tzinfo=UTC)
+    assert reply.source_urls == ("https://mapy.cz/s/reply-route",)
+
+
+@override_settings(
+    BIKEFORUM_DNS_CHECK=False,
+    BIKEFORUM_ALLOWED_ORIGINS=["https://www.bike-forum.cz", "https://www.mtbiker.cz"],
+)
+def test_mtbiker_crawl_fetches_collapsed_replies_and_keeps_the_thread_title() -> None:
+    pages = {COLLAPSED_URL: MTBIKER_COLLAPSED, f"{COLLAPSED_URL}/p2700001": MTBIKER_REPLIES}
+    fetcher = FakeFetcher(pages)
+    result = run_crawl(
+        start_url=COLLAPSED_URL,
+        max_pages=10,
+        fetcher=fetcher,
+        source_checker=NoopSourceChecker(),
+        kind=CrawlTask.Kind.BACKFILL,
+        stream="mtbiker-replies",
+    )
+    assert result["errors"] == []
+    assert fetcher.urls == [COLLAPSED_URL, f"{COLLAPSED_URL}/p2700001"]
+    thread = ForumThread.objects.get()
+    assert thread.title == "Bikepacking na zkoušku"
+    assert thread.posts.count() == 5  # opening post, two top-level posts, two replies
+    source = RouteSource.objects.get()
+    assert source.mapy_url == "https://mapy.cz/s/reply-route"
+    assert source.posts.get().url == f"{COLLAPSED_URL}/p2700002"
+
+
+def test_http_fetcher_asks_for_mtbiker_replies_like_the_page_script() -> None:
+    seen: dict[str, str | None] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nDisallow: /ajax\n")
+        seen[str(request.url)] = request.headers.get("X-Requested-With")
+        return httpx.Response(200, text=MTBIKER_REPLIES)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=False)
+    fetcher = HttpxPageFetcher(client=client, rate_limit=0, host_rate_limits={})
+    with override_settings(
+        BIKEFORUM_ALLOWED_ORIGINS=["https://www.mtbiker.cz"], BIKEFORUM_DNS_CHECK=False
+    ):
+        fetcher.fetch(f"{COLLAPSED_URL}/p2700001")
+        fetcher.fetch(COLLAPSED_URL)
+    assert seen == {f"{COLLAPSED_URL}/p2700001": "XMLHttpRequest", COLLAPSED_URL: None}
+    client.close()
+
+
 def test_http_fetcher_follows_a_redirect_to_another_allowed_origin() -> None:
     requested: list[str] = []
 
