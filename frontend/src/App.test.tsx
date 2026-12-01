@@ -8,13 +8,16 @@ const { MockMap } = vi.hoisted(() => {
     sources: Record<string, { setData: ReturnType<typeof vi.fn> }> = {}
     layers = new Set<string>()
     handlers: Record<string, (event?: never) => void> = {}
+    loadListeners = 0
     features: Array<{ properties: { routeId: string } }> = []
     constructor() {
       MockMap.last = this
     }
     on(event: string, handler: (event?: never) => void) {
       this.handlers[event] = handler
-      if (event === 'load') setTimeout(handler, 0)
+      // Later load listeners fire a little later, as on a busy machine: nothing may depend
+      // on two of them running in the same tick.
+      if (event === 'load') setTimeout(handler, this.loadListeners++ === 0 ? 0 : 30)
       return this
     }
     once(event: string, handler: (event?: never) => void) {

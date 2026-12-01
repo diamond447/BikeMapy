@@ -392,6 +392,8 @@ export function useMapStage({
             'data-map-sources',
             'browse-heatmap,browse-routes,selected-route',
           )
+          // The real camera first: a request made before it would use a guessed area.
+          syncView()
           setMapReady(true)
           onReady(true)
         })
@@ -421,7 +423,6 @@ export function useMapStage({
             return
           onViewChange(nextView)
         }
-        mapInstance.on('load', syncView)
         mapInstance.on('moveend', syncView)
         // Route lines are 1 to 3 px wide, so a pointer counts as on a route within a few
         // pixels of it; a finger gets a wider margin than a mouse.
