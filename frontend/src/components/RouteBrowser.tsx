@@ -1,11 +1,22 @@
 import type { RefObject } from 'react'
 
 import { formatKilometres, hasMetric, routeHeading } from './RouteDetailParts'
+
+function formatKilometreRange(
+  low: string | number | null,
+  high: string | number | null,
+  language: Language,
+): string {
+  const lowKm = formatKilometres(low, language)
+  const highKm = formatKilometres(high, language)
+  return lowKm === highKm ? lowKm : `${lowKm.replace(/\s*km$/, '')}–${highKm}`
+}
 import { filtersChanged } from '../discovery/state'
 import { RouteFilters } from './RouteFilters'
 import { SidebarFooter } from './SidebarFooter'
 import { interactionFromClick, type InteractionMode } from './interaction'
 import type { Filters, Route } from '../discovery/types'
+import type { ThreadGroup } from '../discovery/useThreadGroups'
 import type { Copy, Language } from '../i18n/types'
 
 type ViewportMode = 'heatmap' | 'routes' | undefined
@@ -13,6 +24,10 @@ type ViewportMode = 'heatmap' | 'routes' | undefined
 type RouteBrowserData = {
   filters: Filters
   routes: Route[]
+  /** Thread groups; empty while a thread is open. */
+  groups: ThreadGroup[]
+  groupCount: number
+  openThread: ThreadGroup['thread'] | null
   count: number
   next: string | null
   loading: boolean
@@ -44,6 +59,8 @@ type RouteBrowserActions = {
   onSelectRoute: (id: string, interaction: InteractionMode) => void
   onLoadMore: () => void
   onToggleLanguage: () => void
+  onOpenThread: (group: ThreadGroup) => void
+  onCloseThread: () => void
 }
 
 export type RouteBrowserProps = {
@@ -59,6 +76,9 @@ export function RouteBrowser({ panelNode, copy, language, data, ui, actions }: R
   const {
     filters,
     routes,
+    groups,
+    groupCount,
+    openThread,
     count,
     next,
     loading,
@@ -82,7 +102,41 @@ export function RouteBrowser({ panelNode, copy, language, data, ui, actions }: R
     onSelectRoute,
     onLoadMore,
     onToggleLanguage,
+    onOpenThread,
+    onCloseThread,
   } = actions
+  const routeCard = (route: Route) => {
+    const { name, byline } = routeHeading(route, language)
+    return (
+      <button
+        key={route.id}
+        type="button"
+        className={`route-card ${route.id === selectedId ? 'is-selected' : ''} ${route.id === hoveredRouteId ? 'is-hovered' : ''}`}
+        aria-current={route.id === selectedId ? 'true' : undefined}
+        onMouseEnter={() => onHover(route.id)}
+        onMouseLeave={() => onHover(null)}
+        onFocus={() => onHover(route.id)}
+        onBlur={() => onHover(null)}
+        onClick={(event) => onSelectRoute(route.id, interactionFromClick(event.detail))}
+        data-route-id={route.id}
+      >
+        <span className="route-card-strip" aria-hidden="true" />
+        <span className="route-card-body">
+          <span className="route-card-title">{name}</span>
+          {byline && <span className="route-card-byline">{byline}</span>}
+          {(hasMetric(route.distance_m) || (categoriesEnabled && route.categories[0])) && (
+            <span className="route-card-meta">
+              {hasMetric(route.distance_m) && (
+                <span>{formatKilometres(route.distance_m, language)}</span>
+              )}
+              {categoriesEnabled && route.categories[0] && <span>{route.categories[0].name}</span>}
+            </span>
+          )}
+        </span>
+      </button>
+    )
+  }
+
   return (
     <aside
       ref={panelNode}
@@ -178,7 +232,7 @@ export function RouteBrowser({ panelNode, copy, language, data, ui, actions }: R
             </button>
           </div>
         )}
-        {!loading && !error && routes.length === 0 && (
+        {!loading && !error && (openThread ? routes.length : groups.length) === 0 && (
           <div className="notice">
             <strong>{copy.noMatches}</strong>
             <span>{copy.widerSearch}</span>
@@ -188,41 +242,78 @@ export function RouteBrowser({ panelNode, copy, language, data, ui, actions }: R
           </div>
         )}
         <nav className="route-list" aria-label={copy.routes} tabIndex={-1}>
-          {routes.map((route) => {
-            const { name, byline } = routeHeading(route, language)
-            return (
-              <button
-                key={route.id}
-                type="button"
-                className={`route-card ${route.id === selectedId ? 'is-selected' : ''} ${route.id === hoveredRouteId ? 'is-hovered' : ''}`}
-                aria-current={route.id === selectedId ? 'true' : undefined}
-                onMouseEnter={() => onHover(route.id)}
-                onMouseLeave={() => onHover(null)}
-                onFocus={() => onHover(route.id)}
-                onBlur={() => onHover(null)}
-                onClick={(event) => onSelectRoute(route.id, interactionFromClick(event.detail))}
-                data-route-id={route.id}
-              >
-                <span className="route-card-strip" aria-hidden="true" />
-                <span className="route-card-body">
-                  <span className="route-card-title">{name}</span>
-                  {byline && <span className="route-card-byline">{byline}</span>}
-                  {(hasMetric(route.distance_m) || (categoriesEnabled && route.categories[0])) && (
-                    <span className="route-card-meta">
-                      {hasMetric(route.distance_m) && (
-                        <span>{formatKilometres(route.distance_m, language)}</span>
-                      )}
-                      {categoriesEnabled && route.categories[0] && (
-                        <span>{route.categories[0].name}</span>
-                      )}
-                    </span>
-                  )}
-                </span>
+          {openThread && (
+            <div className="thread-heading">
+              <button type="button" className="thread-back" onClick={onCloseThread}>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <path
+                    d="M15 5 8 12l7 7"
+                    stroke="currentColor"
+                    strokeWidth="2.4"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+                {copy.allThreads}
               </button>
-            )
-          })}
+              <h3>{openThread.title}</h3>
+            </div>
+          )}
+          {openThread
+            ? routes.map(routeCard)
+            : groups.map((group) =>
+                group.route ? (
+                  routeCard(group.route)
+                ) : (
+                  <button
+                    key={`thread-${group.thread.id}`}
+                    type="button"
+                    className="route-card thread-card"
+                    onClick={() => onOpenThread(group)}
+                    aria-label={copy.openThread(group.thread.title, group.route_count)}
+                  >
+                    <span className="route-card-strip" aria-hidden="true" />
+                    <span className="route-card-body">
+                      <span className="route-card-title">{group.thread.title}</span>
+                      <span className="route-card-meta">
+                        <span className="thread-count">{copy.routeCount(group.route_count)}</span>
+                        {hasMetric(group.min_distance_m) && hasMetric(group.max_distance_m) && (
+                          <span>
+                            {formatKilometreRange(
+                              group.min_distance_m,
+                              group.max_distance_m,
+                              language,
+                            )}
+                          </span>
+                        )}
+                      </span>
+                    </span>
+                    <svg
+                      className="thread-chevron"
+                      width="16"
+                      height="16"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      aria-hidden="true"
+                    >
+                      <path
+                        d="m9 5 7 7-7 7"
+                        stroke="currentColor"
+                        strokeWidth="2.4"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    </svg>
+                  </button>
+                ),
+              )}
         </nav>
-        {!loading && !error && routes.length > 0 && (
+        {!loading && !error && !openThread && groupCount > groups.length && (
+          <p className="route-pagination-complete">
+            {copy.threadsShown(groups.length, groupCount)}
+          </p>
+        )}
+        {!loading && !error && openThread && routes.length > 0 && (
           <div className="route-pagination" aria-live="polite">
             <span className="route-progress" role="status">
               {copy.resultsProgress(routes.length, count)}

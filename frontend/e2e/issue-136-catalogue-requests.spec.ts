@@ -1,5 +1,6 @@
 import { test, expect, type Page, type Request } from '@playwright/test'
 import { mockMapTiles } from './mapTiles'
+import { listOrThreads } from './routeThreads'
 
 const routeData = {
   id: '11111111-1111-4111-8111-111111111111',
@@ -153,13 +154,31 @@ async function installFixtures(page: Page, requests: string[], abortedRequests: 
         return
       }
       try {
-        await route.fulfill(json({ count: 1, next: null, previous: null, results: [routeData] }))
+        await route.fulfill(
+          json(
+            listOrThreads(requestUrl.pathname, {
+              count: 1,
+              next: null,
+              previous: null,
+              results: [routeData],
+            }),
+          ),
+        )
       } catch {
         // The catalogue request is expected to be aborted after the first filter change.
       }
       return
     }
-    await route.fulfill(json({ count: 1, next: null, previous: null, results: [filteredRoute] }))
+    await route.fulfill(
+      json(
+        listOrThreads(requestUrl.pathname, {
+          count: 1,
+          next: null,
+          previous: null,
+          results: [filteredRoute],
+        }),
+      ),
+    )
   })
   return {
     waitForPendingRequests: () => Promise.all([initialListHeld, initialViewportHeld]),

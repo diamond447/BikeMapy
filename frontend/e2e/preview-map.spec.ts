@@ -1,5 +1,6 @@
 import { test, expect, type Page } from '@playwright/test'
 import { mockMapTiles } from './mapTiles'
+import { listOrThreads } from './routeThreads'
 
 const routeGeometry = {
   type: 'LineString',
@@ -38,29 +39,31 @@ async function installPreviewFixtures(page: Page) {
         }),
       )
     return route.fulfill(
-      json({
-        count: 1,
-        next: null,
-        previous: null,
-        results: [
-          {
-            id: '11111111-1111-4111-8111-111111111111',
-            slug: 'preview-route',
-            title: 'Preview route',
-            categories: [],
-            distance_m: null,
-            ascent_m: null,
-            descent_m: null,
-            loop_status: 'unknown',
-            source_status: 'unknown',
-            sources: [],
-            variants: [],
-            geometry: null,
-            created_at: '2026-01-01T00:00:00Z',
-            updated_at: '2026-01-01T00:00:00Z',
-          },
-        ],
-      }),
+      json(
+        listOrThreads(url.pathname, {
+          count: 1,
+          next: null,
+          previous: null,
+          results: [
+            {
+              id: '11111111-1111-4111-8111-111111111111',
+              slug: 'preview-route',
+              title: 'Preview route',
+              categories: [],
+              distance_m: null,
+              ascent_m: null,
+              descent_m: null,
+              loop_status: 'unknown',
+              source_status: 'unknown',
+              sources: [],
+              variants: [],
+              geometry: null,
+              created_at: '2026-01-01T00:00:00Z',
+              updated_at: '2026-01-01T00:00:00Z',
+            },
+          ],
+        }),
+      ),
     )
   })
 }

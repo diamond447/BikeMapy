@@ -1,6 +1,7 @@
 import { test, expect, type Page } from '@playwright/test'
 import AxeBuilder from '@axe-core/playwright'
 import { mockMapTiles } from './mapTiles'
+import { listOrThreads } from './routeThreads'
 
 const route = {
   id: '11111111-1111-4111-8111-111111111111',
@@ -37,8 +38,12 @@ async function installFixtures(page: Page) {
       return request.fulfill({
         json: { mode: 'heatmap', zoom: 7, cells: [], routes: [], truncated: false },
       })
-    if (/\/routes\/[^/]+\/$/.test(new URL(url).pathname)) return request.fulfill({ json: route })
-    return request.fulfill({ json: { count: 1, next: null, previous: null, results: [route] } })
+    const list = { count: 1, next: null, previous: null, results: [route] }
+    const { pathname } = new URL(url)
+    if (pathname.endsWith('/threads/'))
+      return request.fulfill({ json: listOrThreads(pathname, list) })
+    if (/\/routes\/[^/]+\/$/.test(pathname)) return request.fulfill({ json: route })
+    return request.fulfill({ json: list })
   })
 }
 

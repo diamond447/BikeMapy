@@ -29,6 +29,10 @@ export const translations = {
     routeCount: (count: number) =>
       `${new Intl.NumberFormat('en-GB').format(count)} ${count === 1 ? 'route' : 'routes'}`,
     hidePanel: 'Hide panel',
+    allThreads: 'All threads',
+    openThread: (title: string, count: number) => `${title}: show ${count} routes`,
+    threadsShown: (shown: number, total: number) =>
+      `${shown} of ${total} threads shown. Zoom in or narrow the filters to see the rest.`,
     expandSheet: 'Expand panel',
     collapseSheet: 'Collapse panel',
     showPanel: 'Show panel',
@@ -193,6 +197,10 @@ export const translations = {
     routeCount: (count: number) =>
       `${new Intl.NumberFormat('cs-CZ').format(count)} ${count === 1 ? 'trasa' : count >= 2 && count <= 4 ? 'trasy' : 'tras'}`,
     hidePanel: 'Skrýt panel',
+    allThreads: 'Všechna vlákna',
+    openThread: (title: string, count: number) => `${title}: zobrazit ${count} tras`,
+    threadsShown: (shown: number, total: number) =>
+      `Zobrazeno ${shown} z ${total} vláken. Přibližte mapu nebo zužte filtry.`,
     expandSheet: 'Rozbalit panel',
     collapseSheet: 'Sbalit panel',
     showPanel: 'Zobrazit panel',

@@ -5,6 +5,7 @@ import { trackProductEvent } from './analytics'
 import { normalizePublicSiteUrl, routeUrl } from './siteMetadata'
 import { reportsEnabled } from './buildConfig'
 import { useRouteList } from './discovery/useRouteList'
+import { useThreadGroups, type ThreadGroup } from './discovery/useThreadGroups'
 import { useViewport } from './discovery/useViewport'
 import { useSelectedRoute } from './discovery/useSelectedRoute'
 import { useReport } from './discovery/useReport'
@@ -80,6 +81,7 @@ function App() {
   const [filters, setFilters] = useState<Filters>(() => normalizeFilters(initial.filters))
   const [view, setView] = useState<ViewState>(initial.view)
   const [selectedId, setSelectedId] = useState<string | null>(initial.routeId)
+  const [openThread, setOpenThread] = useState<ThreadGroup['thread'] | null>(null)
   const [metadataRetryToken, setMetadataRetryToken] = useState(0)
   const [geometryRetryToken, setGeometryRetryToken] = useState(0)
   const [overlap, setOverlap] = useState<string[]>([])
@@ -117,8 +119,25 @@ function App() {
     loadMoreError,
     loadMoreRetryable,
     error,
-  } = useRouteList(filters, view, viewportOnly, retryToken, copy)
-  const viewport = useViewport(view, filters, mapReady, retryToken, copy)
+  } = useRouteList(
+    filters,
+    view,
+    // An open thread lists all its routes, framed on the map, whatever the view.
+    openThread ? false : viewportOnly,
+    retryToken,
+    copy,
+    openThread?.id ?? null,
+    openThread !== null,
+  )
+  const threadGroups = useThreadGroups(
+    filters,
+    view,
+    viewportOnly,
+    retryToken,
+    copy,
+    openThread === null,
+  )
+  const viewport = useViewport(view, filters, mapReady, retryToken, copy, openThread?.id ?? null)
   const selectedState = useSelectedRoute(
     selectedId,
     retryToken,
@@ -134,7 +153,14 @@ function App() {
     metadataLoading: selectedMetadataLoading,
     geometryLoading: selectedGeometryLoading,
   } = selectedState
-  const listedRoute = routes.find((route) => route.id === selectedId)
+  const displayRoutes = useMemo(
+    () =>
+      openThread
+        ? routes
+        : threadGroups.groups.flatMap((group) => (group.route ? [group.route] : [])),
+    [openThread, routes, threadGroups.groups],
+  )
+  const listedRoute = displayRoutes.find((route) => route.id === selectedId)
   // The detail adds its own fields to the list summary, or stands in for a
   // route outside the loaded list.
   const selectedRoute = useMemo(
@@ -152,7 +178,7 @@ function App() {
       selectedGeometryError),
   )
   const selectedIndex = overlap.indexOf(selectedId ?? '')
-  const displayRoutes = routes
+  // Without an open thread the list shows thread groups; a lone route stands in for its group.
   const permanentRouteUrl = selectedRoute
     ? routeUrl(PUBLIC_SITE_URL, selectedRoute.id, selectedRoute.slug)
     : ''
@@ -285,7 +311,12 @@ function App() {
     onHover: setHoveredRouteId,
     onReady: setMapReady,
   })
-  const { jumpTo } = mapStage
+  const { jumpTo, fitArea } = mapStage
+  const openThreadGroup = (group: ThreadGroup) => {
+    setOpenThread(group.thread)
+    if (group.bounds) fitArea(group.bounds as [number, number, number, number])
+  }
+  const closeThread = () => setOpenThread(null)
 
   useEffect(() => {
     if (selectedId && window.innerWidth <= 700) {
@@ -413,11 +444,14 @@ function App() {
           language={language}
           data={{
             filters,
-            loading,
-            error,
+            loading: openThread ? loading : threadGroups.loading,
+            error: openThread ? error : threadGroups.error,
             routes: displayRoutes,
-            count,
-            next,
+            groups: openThread ? [] : threadGroups.groups,
+            groupCount: threadGroups.groupCount,
+            openThread,
+            count: openThread ? count : threadGroups.routeCount,
+            next: openThread ? next : null,
             loadingMore,
             loadMoreError,
             loadMoreRetryable,
@@ -442,6 +476,8 @@ function App() {
             onHover: setHoveredRouteId,
             onSelectRoute: (id, interaction) => selectRoute(id, true, interaction),
             onLoadMore: loadMore,
+            onOpenThread: openThreadGroup,
+            onCloseThread: closeThread,
             onToggleLanguage: toggleLanguage,
           }}
         />

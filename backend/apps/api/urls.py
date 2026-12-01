@@ -8,6 +8,7 @@ from .views_routes import (
     RouteDetailView,
     RouteGpxDownloadView,
     RouteListView,
+    RouteThreadListView,
     SelectedRouteView,
     ViewportRouteView,
 )
@@ -16,6 +17,7 @@ urlpatterns = [
     path("", api_root, name="api-root"),
     path("analytics/events/", AnalyticsEventView.as_view(), name="analytics-events"),
     path("routes/", RouteListView.as_view(), name="public-route-list"),
+    path("routes/threads/", RouteThreadListView.as_view(), name="public-route-threads"),
     path("routes/viewport/", ViewportRouteView.as_view(), name="public-route-viewport"),
     path("routes/<uuid:route_id>/", RouteDetailView.as_view(), name="public-route-detail"),
     path("routes/<uuid:route_id>/gpx/", RouteGpxDownloadView.as_view(), name="public-route-gpx"),

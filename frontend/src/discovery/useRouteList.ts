@@ -53,6 +53,9 @@ export function useRouteList(
   viewportOnly: boolean,
   retryToken: number,
   copy: RouteListCopy,
+  /** Routes of one forum thread only; with `enabled` false nothing loads (thread groups show). */
+  thread: number | null = null,
+  enabled = true,
 ) {
   const [state, setState] = useState<RouteListState>(emptyState)
   const requestIdRef = useRef(0)
@@ -70,6 +73,7 @@ export function useRouteList(
     Object.entries(debouncedFilters.filters).forEach(([key, value]) => {
       if (value) params.set(key, value)
     })
+    if (thread !== null) params.set('thread', String(thread))
     if (viewportOnly && view.bounds) {
       params.set('west', String(view.bounds[0]))
       params.set('south', String(view.bounds[1]))
@@ -77,7 +81,7 @@ export function useRouteList(
       params.set('north', String(view.bounds[3]))
     }
     return params.toString()
-  }, [debouncedFilters.filters, view.bounds, viewportOnly])
+  }, [debouncedFilters.filters, thread, view.bounds, viewportOnly])
 
   useEffect(() => {
     mountedRef.current = true
@@ -100,7 +104,7 @@ export function useRouteList(
 
   // "Only in map view" waits for the map to report its bounds instead of first
   // loading the whole catalogue and replacing it a moment later.
-  const waitingForBounds = viewportOnly && !view.bounds
+  const waitingForBounds = !enabled || (viewportOnly && !view.bounds)
 
   useEffect(() => {
     if (waitingForBounds) return

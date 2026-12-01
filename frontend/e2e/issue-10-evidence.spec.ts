@@ -1,5 +1,6 @@
 import { test, expect, type Page } from '@playwright/test'
 import { mockMapTiles } from './mapTiles'
+import { listOrThreads } from './routeThreads'
 
 const routeGeometry = {
   type: 'LineString',
@@ -85,6 +86,19 @@ async function installEvidenceFixtures(page: Page) {
     const url = new URL(route.request().url())
     const geometryMatch = url.pathname.match(/\/routes\/([^/]+)\/geometry\/$/)
     const metadataMatch = url.pathname.match(/\/routes\/([^/]+)\/$/)
+    if (url.pathname.endsWith('/threads/')) {
+      await route.fulfill(
+        json(
+          listOrThreads(url.pathname, {
+            count: routes.length,
+            next: null,
+            previous: null,
+            results: routes,
+          }),
+        ),
+      )
+      return
+    }
     if (url.pathname.endsWith('/viewport/')) {
       await route.fulfill(
         json({

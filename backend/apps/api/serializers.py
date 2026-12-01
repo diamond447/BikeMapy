@@ -314,3 +314,43 @@ class RouteSerializer(RouteSummarySerializer):
         if version is None:
             return None
         return _geojson(version.normalized_geometry)
+
+
+class ThreadReferenceSerializer(serializers.Serializer[Any]):
+    id = serializers.IntegerField(read_only=True)
+    title = serializers.CharField(read_only=True)
+    url = serializers.URLField(read_only=True)
+
+
+class RouteThreadGroupSerializer(serializers.Serializer[Any]):
+    """Routes of one forum thread: how many, how long, and where on the map."""
+
+    thread = ThreadReferenceSerializer(read_only=True)
+    route_count = serializers.IntegerField(read_only=True)
+    min_distance_m = serializers.DecimalField(
+        max_digits=12, decimal_places=2, allow_null=True, read_only=True
+    )
+    max_distance_m = serializers.DecimalField(
+        max_digits=12, decimal_places=2, allow_null=True, read_only=True
+    )
+    bounds = serializers.ListField(
+        child=serializers.FloatField(),
+        min_length=4,
+        max_length=4,
+        allow_null=True,
+        read_only=True,
+        help_text="west, south, east, north of the thread's routes (PostgreSQL only).",
+    )
+    route = RouteSummarySerializer(
+        allow_null=True, read_only=True, help_text="The route itself when the thread has one."
+    )
+
+
+class RouteThreadGroupPageSerializer(serializers.Serializer[Any]):
+    """A page of thread groups, plus the routes they hold in total."""
+
+    count = serializers.IntegerField(read_only=True, help_text="Thread groups in all pages.")
+    next = serializers.URLField(allow_null=True, read_only=True)
+    previous = serializers.URLField(allow_null=True, read_only=True)
+    route_count = serializers.IntegerField(read_only=True, help_text="Routes in all groups.")
+    results = RouteThreadGroupSerializer(many=True, read_only=True)

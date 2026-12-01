@@ -611,5 +611,34 @@ export function useMapStage({
     })
   }, [mapReady, profileCursor, selected])
 
-  return { mapRef, mapError: error, jumpTo }
+  /** Frame a box (west, south, east, north), e.g. the routes of an opened thread. */
+  const fitArea = useCallback(
+    (bounds: [number, number, number, number]) => {
+      const map = mapRef.current
+      if (!map || typeof map.fitBounds !== 'function') return
+      const mobile = window.innerWidth <= 700
+      const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false
+      map.fitBounds(
+        [
+          [bounds[0], bounds[1]],
+          [bounds[2], bounds[3]],
+        ],
+        {
+          padding: mobile
+            ? {
+                top: 130,
+                right: 24,
+                bottom: Math.min(mobileSheetHeight, window.innerHeight * 0.5) + 24,
+                left: 24,
+              }
+            : { top: 80, right: 80, bottom: 80, left: 80 },
+          maxZoom: 14,
+          duration: reducedMotion ? 0 : 600,
+        },
+      )
+    },
+    [mobileSheetHeight],
+  )
+
+  return { mapRef, mapError: error, jumpTo, fitArea }
 }

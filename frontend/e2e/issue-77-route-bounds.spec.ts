@@ -1,5 +1,6 @@
 import { test, expect, type Page } from '@playwright/test'
 import { mockMapTiles } from './mapTiles'
+import { listOrThreads } from './routeThreads'
 
 const routeId = '77777777-7777-4777-8777-777777777777'
 const pointCount = 200_000
@@ -65,8 +66,10 @@ async function installFixtures(page: Page) {
       updated_at: '2026-01-01T00:00:00Z',
     }
     // The route's own record, as the API returns it; the list holds the same summary.
+    const list = { count: 1, next: null, previous: null, results: [largeRoute] }
+    if (pathname.endsWith('/threads/')) return route.fulfill(json(listOrThreads(pathname, list)))
     if (/\/routes\/[^/]+\/$/.test(pathname)) return route.fulfill(json(largeRoute))
-    return route.fulfill(json({ count: 1, next: null, previous: null, results: [largeRoute] }))
+    return route.fulfill(json(list))
   })
 }
 

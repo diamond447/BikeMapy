@@ -17,7 +17,7 @@ from django.contrib.postgres.search import SearchQuery, SearchRank, SearchVector
 from django.core.exceptions import ValidationError
 from django.core.files.storage import default_storage
 from django.db import connection
-from django.db.models import Exists, F, OuterRef, Prefetch, Q, QuerySet
+from django.db.models import Count, Exists, F, Max, Min, OuterRef, Prefetch, Q, QuerySet, Subquery
 from django.http import FileResponse, HttpResponse
 from django.shortcuts import get_object_or_404
 from drf_spectacular.types import OpenApiTypes
@@ -39,6 +39,7 @@ from apps.catalogue.models import (
     RouteLifecycle,
     RouteSource,
     RouteSourceMerge,
+    RouteSourcePost,
     SimilarityRelationship,
 )
 from apps.catalogue.spatial import (
@@ -52,6 +53,8 @@ from .pagination import RoutePagination
 from .serializers import (
     RouteSerializer,
     RouteSummarySerializer,
+    RouteThreadGroupPageSerializer,
+    RouteThreadGroupSerializer,
     SpatialRouteSerializer,
     ViewportResponseSerializer,
 )
@@ -73,6 +76,14 @@ ROUTE_FILTER_PARAMETERS = [
     OpenApiParameter("south", OpenApiTypes.NUMBER),
     OpenApiParameter("east", OpenApiTypes.NUMBER),
     OpenApiParameter("north", OpenApiTypes.NUMBER),
+    OpenApiParameter(
+        "thread", OpenApiTypes.INT, description="Only routes first posted in this forum thread."
+    ),
+    OpenApiParameter(
+        "near",
+        OpenApiTypes.STR,
+        description="`longitude,latitude`: nearest routes first (PostgreSQL only).",
+    ),
     OpenApiParameter("page", OpenApiTypes.INT),
     OpenApiParameter("page_size", OpenApiTypes.INT),
 ]
@@ -92,7 +103,43 @@ VIEWPORT_PARAMETERS = [
     OpenApiParameter("max_distance_m", OpenApiTypes.NUMBER),
     OpenApiParameter("min_ascent_m", OpenApiTypes.NUMBER),
     OpenApiParameter("max_ascent_m", OpenApiTypes.NUMBER),
+    OpenApiParameter("thread", OpenApiTypes.INT),
 ]
+
+
+def primary_thread_id() -> Subquery:
+    """The forum thread a route belongs to: its primary post's, else its earliest post's."""
+
+    return Subquery(
+        RouteSourcePost.objects.filter(source__route=OuterRef("pk"))
+        .order_by("-is_primary", F("post__posted_at").asc(nulls_last=True), "pk")
+        .values("post__thread_id")[:1]
+    )
+
+
+def near_point(params: Any) -> tuple[float, float] | None:
+    raw = str(params.get("near", "") or "").strip()
+    if not raw:
+        return None
+    try:
+        longitude, latitude = (float(part) for part in raw.split(","))
+    except ValueError as exc:
+        raise ParseError("near must be 'longitude,latitude'") from exc
+    if not (-180 <= longitude <= 180 and -90 <= latitude <= 90):
+        raise ParseError("near is outside the world")
+    return longitude, latitude
+
+
+def with_nearness(queryset: QuerySet[Route], point: tuple[float, float]) -> QuerySet[Route]:
+    """Annotate ``_near``, the distance in degrees: enough to order by, not to show."""
+
+    # GIS imports stay local: the SQLite test job runs without GDAL.
+    from django.contrib.gis.db.models.functions import Distance
+    from django.contrib.gis.geos import Point
+
+    return queryset.annotate(
+        _near=Distance("current_approved_version__simplified_geometry", Point(*point, srid=4326))
+    )
 
 
 def _source_queryset() -> QuerySet[RouteSource]:
@@ -310,6 +357,11 @@ def filter_routes(queryset: QuerySet[Route], params: Any) -> QuerySet[Route]:
     loop_status = params.get("loop_status", "").strip()
     if loop_status:
         queryset = queryset.filter(current_approved_version__loop_status=loop_status)
+    thread = str(params.get("thread", "") or "").strip()
+    if thread:
+        queryset = queryset.annotate(_primary_thread=primary_thread_id()).filter(
+            _primary_thread=_int(thread, "thread")
+        )
     source_status = params.get("source_status", "").strip()
     if source_status:
         queryset = queryset.filter(current_approved_version__source__source_status=source_status)
@@ -341,13 +393,97 @@ class RouteListView(ListAPIView):
     pagination_class = RoutePagination
 
     def get_queryset(self) -> QuerySet[Route]:
-        queryset = filter_routes(public_route_queryset(), self.request.query_params)
-        if (
-            self.request.query_params.get("search", "").strip()
-            and connection.vendor == "postgresql"
-        ):
+        params = self.request.query_params
+        queryset = filter_routes(public_route_queryset(), params)
+        if params.get("search", "").strip() and connection.vendor == "postgresql":
             return queryset.order_by("-_search_rank", "-updated_at", "id")
+        point = near_point(params)
+        if point is not None and connection.vendor == "postgresql":
+            return with_nearness(queryset, point).order_by(
+                F("_near").asc(nulls_last=True), "-updated_at", "id"
+            )
         return queryset.order_by("-updated_at", "id")
+
+
+@extend_schema(parameters=ROUTE_FILTER_PARAMETERS, responses=RouteThreadGroupPageSerializer)
+class RouteThreadListView(APIView):
+    """Routes grouped by the forum thread they were first posted in.
+
+    The same filters as the route list. Groups come nearest first with ``near`` on
+    PostgreSQL, else most recently updated first. A one-route group carries that route.
+    """
+
+    def groups(self, params: Any) -> list[dict[str, Any]]:
+        filtered = filter_routes(public_route_queryset(), params)
+        routes: QuerySet[Any] = Route.objects.filter(pk__in=filtered.values("pk")).annotate(
+            _thread=primary_thread_id()
+        )
+        postgres = connection.vendor == "postgresql"
+        point = near_point(params)  # validated everywhere, used where PostGIS can
+        if not postgres:
+            point = None
+        aggregates: dict[str, Any] = {
+            "route_count": Count("pk"),
+            "min_distance_m": Min("current_approved_version__distance_m"),
+            "max_distance_m": Max("current_approved_version__distance_m"),
+            "latest": Max("updated_at"),
+        }
+        if postgres:
+            from django.contrib.gis.db.models.aggregates import Extent
+
+            aggregates["extent"] = Extent("current_approved_version__simplified_geometry")
+        if point is not None:
+            routes = with_nearness(routes, point)
+            aggregates["nearest"] = Min("_near")
+        groups = list(
+            routes.filter(_thread__isnull=False).order_by().values("_thread").annotate(**aggregates)
+        )
+        if point is not None:
+            # PostGIS hands back a Distance measure; its standard value orders the groups.
+            groups.sort(
+                key=lambda group: (
+                    group["nearest"] is None,
+                    float(getattr(group["nearest"], "standard", group["nearest"]) or 0),
+                )
+            )
+        else:
+            groups.sort(key=lambda group: group["latest"], reverse=True)
+        return groups
+
+    def get(self, request: Request) -> Response:
+        groups = self.groups(request.query_params)
+        paginator = RoutePagination()
+        page = paginator.paginate_queryset(groups, request, view=self) or []
+        threads = ForumThread.objects.in_bulk([group["_thread"] for group in page])
+        single = [group["_thread"] for group in page if group["route_count"] == 1]
+        single_routes: dict[int, Route] = {}
+        if single:
+            for route in (
+                filter_routes(public_route_queryset(), request.query_params)
+                .annotate(_thread=primary_thread_id())
+                .filter(_thread__in=single)
+            ):
+                single_routes[route._thread] = route
+        results = []
+        for group in page:
+            thread = threads.get(group["_thread"])
+            extent = group.get("extent")
+            results.append(
+                {
+                    "thread": thread,
+                    "route_count": group["route_count"],
+                    "min_distance_m": group["min_distance_m"],
+                    "max_distance_m": group["max_distance_m"],
+                    "bounds": list(extent) if extent else None,
+                    "route": single_routes.get(group["_thread"]),
+                }
+            )
+        response = paginator.get_paginated_response(
+            RouteThreadGroupSerializer(results, many=True).data
+        )
+        # The routes across every group, so the list can say how many routes it shows.
+        response.data["route_count"] = sum(group["route_count"] for group in groups)
+        return response
 
 
 @extend_schema(
@@ -468,6 +604,7 @@ class ViewportRouteView(APIView):
                 "max_distance_m",
                 "min_ascent_m",
                 "max_ascent_m",
+                "thread",
             )
             filter_inputs = {name: request.query_params.get(name, "") for name in filter_names}
             normalized_filters = normalize_filter_inputs(filter_inputs)
