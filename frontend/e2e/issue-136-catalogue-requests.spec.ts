@@ -177,7 +177,8 @@ test('debounces catalogue typing, cancels the old list, and keeps final list and
   const requests: string[] = []
   const abortedRequests: string[] = []
   const fixtures = await installFixtures(page, requests, abortedRequests)
-  await page.goto('/')
+  // The whole catalogue, not only the map view, so the list loads before the map reports bounds.
+  await page.goto('/?inview=0')
   await expect(page.locator('.map-canvas')).toHaveAttribute('data-map-ready', 'true')
 
   const search = page.getByRole('searchbox', { name: /search routes/i })

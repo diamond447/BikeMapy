@@ -13,6 +13,8 @@ export type MapStageProps = {
   mapError: string | null
   mapMode: 'heatmap' | 'routes' | undefined
   routeCount: number
+  /** False when the list already counts the routes in view. */
+  showRouteCount: boolean
   onRetryMap: () => void
   onRetryData: () => void
 }
@@ -27,6 +29,7 @@ export function MapStage({
   mapError,
   mapMode,
   routeCount,
+  showRouteCount,
   onRetryMap,
   onRetryData,
 }: MapStageProps) {
@@ -49,7 +52,9 @@ export function MapStage({
               ? copy.filteredDensity
               : mapMode === 'heatmap'
                 ? copy.density
-                : copy.routesInView(routeCount)}
+                : showRouteCount
+                  ? copy.routesInView(routeCount)
+                  : null}
       </div>
       <div className="map-empty">
         {(mapError || error) && (

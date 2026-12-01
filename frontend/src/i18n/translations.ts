@@ -67,6 +67,7 @@ export const translations = {
     intro:
       'Explore the roads people return to. Search the archive, then let the map take the lead.',
     searchPlaceholder: 'Search places, authors or routes',
+    searchPlaceholderShort: 'Search routes',
     author: 'Author',
     authorPlaceholder: 'e.g. Jana',
     category: 'Category',
@@ -229,6 +230,7 @@ export const translations = {
     headingSecond: 'ke které se vrátíte.',
     intro: 'Prozkoumejte cesty, na které se lidé vracejí. Prohledejte archiv a nechte vést mapu.',
     searchPlaceholder: 'Hledat místo, autora nebo trasu',
+    searchPlaceholderShort: 'Hledat trasy',
     author: 'Autor',
     authorPlaceholder: 'např. Jana',
     category: 'Kategorie',

@@ -1,6 +1,7 @@
 import type { RefObject } from 'react'
 
 import { formatKilometres, hasMetric, routeHeading } from './RouteDetailParts'
+import { filtersChanged } from '../discovery/state'
 import { RouteFilters } from './RouteFilters'
 import { SidebarFooter } from './SidebarFooter'
 import { interactionFromClick, type InteractionMode } from './interaction'
@@ -130,7 +131,12 @@ export function RouteBrowser({ panelNode, copy, language, data, ui, actions }: R
             aria-label={copy.searchRoutes}
             value={filters.search}
             onChange={(event) => onUpdateFilter('search', event.target.value)}
-            placeholder={copy.searchPlaceholder}
+            // On a phone the wordmark shares the field, so the hint is shorter.
+            placeholder={
+              typeof window !== 'undefined' && window.innerWidth <= 700
+                ? copy.searchPlaceholderShort
+                : copy.searchPlaceholder
+            }
           />
           {!filters.search && (
             // The phone layout shows the wordmark inside the search field until a search starts.
@@ -157,7 +163,7 @@ export function RouteBrowser({ panelNode, copy, language, data, ui, actions }: R
         <div className="results-heading" data-sheet-handle>
           <h2>{loading ? copy.reading : error ? copy.unavailable : copy.resultHeading}</h2>
           <span className="results-count">{!loading && !error && copy.routeCount(count)}</span>
-          {Object.values(filters).some(Boolean) && (
+          {filtersChanged(filters) && (
             <button type="button" className="clear-filters" onClick={onResetFilters}>
               {copy.clearFilters}
             </button>

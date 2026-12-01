@@ -125,7 +125,9 @@ test('captures the desktop map-first discovery state with overlap controls', asy
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.goto('/')
   await expect(page.getByRole('button', { name: /south moravia ridge ride/i })).toBeVisible()
-  await expect(page.getByText(/2 routes in view/i)).toBeVisible()
+  await expect(page.locator('.results-heading')).toContainText('2 routes')
+  // Both routes are on the map before it is clicked.
+  await expect(page.locator('.map-canvas')).toHaveAttribute('data-map-route-features', '2')
   await expect(page.locator('.maplibregl-canvas')).toBeVisible()
   await page.evaluate(() => document.fonts.ready)
   // MapLibre v6 may need an extra render cycle after the source data arrives.
@@ -157,8 +159,9 @@ test('captures unobscured mobile selection and the return-to-list flow', async (
   await page.getByRole('button', { name: /south moravia ridge ride/i }).click()
   await expect(page.getByRole('heading', { name: /south moravia ridge ride/i })).toBeVisible()
   await expect(page.locator('.route-sheet .route-detail')).toBeVisible()
-  const selectedToggle = page.getByRole('button', { name: /hide routes/i })
-  await expect(selectedToggle).toBeVisible()
+  // The detail opens half way up, so the toggle offers to expand.
+  const selectedToggle = page.getByRole('button', { name: /expand routes/i })
+  await expect(selectedToggle).toBeAttached()
   await expect(selectedToggle).toBeDisabled()
   const detailBox = await page.locator('.route-sheet .route-detail').boundingBox()
   expect(detailBox).not.toBeNull()

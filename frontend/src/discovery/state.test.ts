@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest'
-import { parseState, writeUrl } from './state'
+import { INITIAL_FILTERS, STORAGE_KEY, parseState, writeUrl } from './state'
 
 describe('discovery URL state', () => {
   beforeEach(() => {
@@ -22,7 +22,7 @@ describe('discovery URL state', () => {
 
   it('uses defaults for missing URL values and restores private state only without URL state', () => {
     localStorage.setItem(
-      'bikemapy:discovery-state',
+      STORAGE_KEY,
       JSON.stringify({
         filters: { search: 'private' },
         routeId: 'route-1',
@@ -37,7 +37,32 @@ describe('discovery URL state', () => {
       expect.objectContaining({ longitude: 16.6, latitude: 49.2, zoom: 7.5 }),
     )
     window.history.replaceState({}, '', '/')
-    expect(parseState().filters.search).toBe('private')
+    const restored = parseState()
+    expect(restored.filters.search).toBe('private')
+    // Filters come back, a route opens only from a link.
+    expect(restored.routeId).toBeNull()
+  })
+
+  it('starts at 5 km and only in map view, and remembers either being turned off', () => {
+    window.history.replaceState({}, '', '/?lng=16.6&lat=49.2&z=8')
+    expect(parseState().filters.min_distance_m).toBe('5000')
+    expect(parseState().viewportOnly).toBe(true)
+    window.history.replaceState({}, '', '/?lng=16.6&lat=49.2&z=8&dmin=0&inview=0')
+    expect(parseState().filters.min_distance_m).toBe('')
+    expect(parseState().viewportOnly).toBe(false)
+
+    writeUrl(INITIAL_FILTERS, { longitude: 16.6, latitude: 49.2, zoom: 8 }, null, 'replace', true)
+    expect(window.location.search).not.toContain('dmin')
+    expect(window.location.search).not.toContain('inview')
+    writeUrl(
+      { ...INITIAL_FILTERS, min_distance_m: '' },
+      { longitude: 16.6, latitude: 49.2, zoom: 8 },
+      null,
+      'replace',
+      false,
+    )
+    expect(window.location.search).toContain('dmin=0')
+    expect(window.location.search).toContain('inview=0')
   })
 
   it('writes canonical filter, viewport, and route parameters', () => {
@@ -47,7 +72,7 @@ describe('discovery URL state', () => {
         author: '',
         year: '',
         category: '',
-        min_distance_m: '',
+        min_distance_m: '5000',
         max_distance_m: '',
         min_ascent_m: '',
         max_ascent_m: '',
@@ -55,12 +80,12 @@ describe('discovery URL state', () => {
       { longitude: 16.6, latitude: 49.2, zoom: 7.5 },
       'route-1',
       'replace',
-      true,
+      false,
       'forest-loop',
     )
     expect(window.location.search).toContain('q=forest')
     expect(window.location.search).toContain('route=route-1')
     expect(window.location.search).toContain('slug=forest-loop')
-    expect(window.location.search).toContain('inview=1')
+    expect(window.location.search).toContain('inview=0')
   })
 })

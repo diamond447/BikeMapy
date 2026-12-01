@@ -24,7 +24,7 @@ import type { InteractionMode } from './components/interaction'
 import { translations } from './i18n/translations'
 import type { Language } from './i18n/types'
 import {
-  DEFAULT_FILTERS,
+  INITIAL_FILTERS,
   STORAGE_KEY,
   categoriesEnabled,
   normalizeFilters,
@@ -213,8 +213,9 @@ function App() {
       setOverlap(id ? [id] : [])
       if (window.innerWidth <= 700) {
         if (id) {
+          // Half way up, so the route stays in view above its detail.
           setPanelOpen(false)
-          setMobileSheetPosition('full')
+          setMobileSheetPosition('half')
         } else if (interaction === 'keyboard') {
           setPanelOpen(true)
           setMobileSheetPosition('half')
@@ -333,7 +334,7 @@ function App() {
   }, [jumpTo, selectedId])
   const updateFilter = (key: keyof Filters, value: string) =>
     setFilters((current) => ({ ...current, [key]: value }))
-  const resetFilters = () => setFilters(DEFAULT_FILTERS)
+  const resetFilters = () => setFilters(INITIAL_FILTERS)
   const retry = () => setRetryToken((current) => current + 1)
   const copyPermanentLink = async () => {
     if (!permanentRouteUrl) return
@@ -401,6 +402,7 @@ function App() {
         mapError={mapStage.mapError}
         mapMode={viewport.data?.mode}
         routeCount={viewport.data?.routes.length ?? 0}
+        showRouteCount={!viewportOnly}
         onRetryMap={() => setMapRetry((current) => current + 1)}
         onRetryData={retry}
       />

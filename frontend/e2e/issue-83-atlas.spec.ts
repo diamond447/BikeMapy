@@ -136,7 +136,7 @@ test('mobile atlas keeps the map visible while the sheet has three reachable pos
   await sheetToggle.click()
   await page.getByRole('button', { name: /atlas ridge loop/i }).click()
   await expect(page.locator('.route-sheet .route-detail')).toBeVisible()
-  await expect(page.getByRole('button', { name: /hide routes/i })).toBeVisible()
+  await expect(page.getByTestId('sheet-position')).toHaveAttribute('data-position', 'half')
   const mobileFooter = page.locator('.route-sheet .app-footer')
   const mobileLanguage = mobileFooter.getByRole('button', { name: /change language/i })
   await expect(mobileFooter).toBeVisible()

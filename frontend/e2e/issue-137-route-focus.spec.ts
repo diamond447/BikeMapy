@@ -109,7 +109,8 @@ test('mobile browser Back after pointer selection does not apply keyboard restor
   })
   await page.goBack()
   await expect(page.locator('.route-sheet .route-detail')).toHaveCount(0)
-  await expect(page.locator('[data-testid="sheet-position"]')).not.toHaveAttribute(
+  // Back leaves the sheet where the pointer selection put it; focus stays on the map.
+  await expect(page.locator('[data-testid="sheet-position"]')).toHaveAttribute(
     'data-position',
     'half',
   )

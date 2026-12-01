@@ -100,7 +100,8 @@ test('production preview renders MapLibre sources and loads its worker', async (
     .poll(async () => Number(await map.getAttribute('data-map-rendered-features')))
     .toBeGreaterThan(0)
   await expect(map.locator('.maplibregl-canvas')).toBeVisible()
-  await expect(page.getByText('1 routes in view')).toBeVisible()
+  // "Only in map view" is on, so the list heading carries the count.
+  await expect(page.locator('.results-heading')).toContainText(/1 route\b/)
 
   expect(workerResponses).toContain(200)
   expect(workerFailures).toEqual([])
