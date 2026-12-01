@@ -254,7 +254,8 @@ class RouteSource(models.Model):
     """One immutable Mapy URL with many forum-post provenance relationships."""
 
     route = models.ForeignKey(Route, on_delete=models.PROTECT, related_name="sources")
-    mapy_url = models.URLField(unique=True, max_length=1000)
+    # Planned routes with many waypoints run past 1000 characters.
+    mapy_url = models.URLField(unique=True, max_length=2000)
     posts = models.ManyToManyField(
         ForumPost, through="RouteSourcePost", related_name="route_sources"
     )
@@ -682,7 +683,7 @@ class RouteSourceMerge(models.Model):
 class SourceDenylistEntry(models.Model):
     """Persistent source block preventing automatic re-import after takedown."""
 
-    source_url = models.URLField(unique=True, max_length=1000)
+    source_url = models.URLField(unique=True, max_length=2000)
     route_source = models.ForeignKey(
         RouteSource,
         on_delete=models.SET_NULL,

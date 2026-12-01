@@ -122,7 +122,14 @@ def _text(node: Any) -> str:
 
 
 def _absolute(base: str, href: str) -> str:
-    return urljoin(base, href) if href else ""
+    """The link made absolute, or "" for an address urllib cannot read (e.g. a stray "[")."""
+
+    if not href:
+        return ""
+    try:
+        return urljoin(base, href)
+    except ValueError:
+        return ""
 
 
 def _is_mapy_host(hostname: str | None) -> bool:
@@ -226,6 +233,8 @@ def _same_origin(base: str, target: str) -> bool:
     except ValueError:
         return False
 
+
+MAX_SOURCE_URL_LENGTH = RouteSource._meta.get_field("mapy_url").max_length or 2000
 
 # Single-segment /forum/<x> paths that are forum pages or actions, not threads.
 FORUM_RESERVED_SLUGS = frozenset(
@@ -1152,6 +1161,10 @@ def import_thread(
         for source_url in post_data.source_urls:
             if source_url in denied_source_urls:
                 result.denied += 1
+                continue
+            if len(source_url) > MAX_SOURCE_URL_LENGTH:
+                # One overlong link must not cost the page its other posts and links.
+                result.errors.append(f"Mapy link longer than {MAX_SOURCE_URL_LENGTH} characters")
                 continue
             source = RouteSource.objects.select_related("route").filter(mapy_url=source_url).first()
             if source is None:
