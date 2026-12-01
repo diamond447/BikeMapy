@@ -13,6 +13,8 @@ export function useViewport(
   ready: boolean,
   retryToken: number,
   copy: ViewportCopy,
+  /** An open forum thread: the map shows only its routes. */
+  thread: number | null = null,
 ) {
   const [state, setState] = useState<{
     data: ViewportResponse | null
@@ -66,6 +68,7 @@ export function useViewport(
       limit: 2000,
       cell_limit: 10000,
       ...Object.fromEntries(Object.entries(debouncedFilters.filters).filter(([, value]) => value)),
+      ...(thread !== null ? { thread } : {}),
     }
     // Mark the external request as pending while it is in flight.
     // eslint-disable-next-line react-hooks/set-state-in-effect
@@ -102,6 +105,7 @@ export function useViewport(
     debouncedFilters.revision,
     ready,
     retryToken,
+    thread,
     view.bounds,
     view.latitude,
     view.longitude,

@@ -121,6 +121,28 @@ export interface paths {
     patch?: never
     trace?: never
   }
+  '/api/v1/routes/threads/': {
+    parameters: {
+      query?: never
+      header?: never
+      path?: never
+      cookie?: never
+    }
+    /**
+     * @description Routes grouped by the forum thread they were first posted in.
+     *
+     *     The same filters as the route list. Groups come nearest first with ``near`` on
+     *     PostgreSQL, else most recently updated first. A one-route group carries that route.
+     */
+    get: operations['v1_routes_threads_retrieve']
+    put?: never
+    post?: never
+    delete?: never
+    options?: never
+    head?: never
+    patch?: never
+    trace?: never
+  }
   '/api/v1/routes/viewport/': {
     parameters: {
       query?: never
@@ -268,6 +290,31 @@ export interface components {
       /** Format: date-time */
       readonly updated_at: string
     }
+    /** @description Routes of one forum thread: how many, how long, and where on the map. */
+    RouteThreadGroup: {
+      readonly thread: components['schemas']['ThreadReference']
+      readonly route_count: number
+      /** Format: decimal */
+      readonly min_distance_m: string | null
+      /** Format: decimal */
+      readonly max_distance_m: string | null
+      /** @description west, south, east, north of the thread's routes (PostgreSQL only). */
+      readonly bounds: number[] | null
+      /** @description The route itself when the thread has one. */
+      readonly route: components['schemas']['RouteSummary'] | null
+    }
+    /** @description A page of thread groups, plus the routes they hold in total. */
+    RouteThreadGroupPage: {
+      /** @description Thread groups in all pages. */
+      readonly count: number
+      /** Format: uri */
+      readonly next: string | null
+      /** Format: uri */
+      readonly previous: string | null
+      /** @description Routes in all groups. */
+      readonly route_count: number
+      readonly results: components['schemas']['RouteThreadGroup'][]
+    }
     SourceAttribution: {
       /** Format: uri */
       mapy_url: string
@@ -289,6 +336,12 @@ export interface components {
         type: 'Point' | 'LineString' | 'MultiLineString' | 'Polygon' | 'MultiPolygon'
         coordinates: number[] | number[][] | number[][][] | number[][][][]
       } | null
+    }
+    ThreadReference: {
+      readonly id: number
+      readonly title: string
+      /** Format: uri */
+      readonly url: string
     }
     Variant: {
       /** Format: uuid */
@@ -362,6 +415,8 @@ export interface operations {
         max_distance_m?: number
         min_ascent_m?: number
         min_distance_m?: number
+        /** @description `longitude,latitude`: nearest routes first (PostgreSQL only). */
+        near?: string
         north?: number
         page?: number
         page_size?: number
@@ -369,6 +424,8 @@ export interface operations {
         search?: string
         source_status?: string
         south?: number
+        /** @description Only routes first posted in this forum thread. */
+        thread?: number
         west?: number
         /** @description Year a source post was published. */
         year?: number
@@ -534,6 +591,49 @@ export interface operations {
       }
     }
   }
+  v1_routes_threads_retrieve: {
+    parameters: {
+      query?: {
+        author?: string
+        /** @description Category slug. */
+        category?: string
+        east?: number
+        loop_status?: string
+        max_ascent_m?: number
+        max_distance_m?: number
+        min_ascent_m?: number
+        min_distance_m?: number
+        /** @description `longitude,latitude`: nearest routes first (PostgreSQL only). */
+        near?: string
+        north?: number
+        page?: number
+        page_size?: number
+        /** @description Full-text route, place, or author search. */
+        search?: string
+        source_status?: string
+        south?: number
+        /** @description Only routes first posted in this forum thread. */
+        thread?: number
+        west?: number
+        /** @description Year a source post was published. */
+        year?: number
+      }
+      header?: never
+      path?: never
+      cookie?: never
+    }
+    requestBody?: never
+    responses: {
+      200: {
+        headers: {
+          [name: string]: unknown
+        }
+        content: {
+          'application/json': components['schemas']['RouteThreadGroupPage']
+        }
+      }
+    }
+  }
   v1_routes_viewport_retrieve: {
     parameters: {
       query: {
@@ -550,6 +650,7 @@ export interface operations {
         north: number
         search?: string
         south: number
+        thread?: number
         west: number
         /** @description Year a source post was published. */
         year?: number

@@ -69,8 +69,60 @@ vi.mock('maplibre-gl', () => ({
   setWorkerUrl: vi.fn(),
 }))
 
+// The thread groups come from whatever each test serves for the route list: a plain
+// list becomes one group per route, a paged or inconsistent one a thread to open first.
+vi.mock('./discovery/threadsApi', async () => {
+  const { apiClient: client } = await import('./api/client')
+  return {
+    fetchThreadGroups: vi.fn(async (query: Record<string, string>, signal: AbortSignal) => {
+      const listQuery = { ...query }
+      delete listQuery.near
+      const { data, error } = await client.GET('/api/v1/routes/', {
+        params: { query: listQuery } as never,
+        signal,
+      })
+      if (error || !data || !Array.isArray((data as { results?: unknown }).results))
+        return { data: undefined, error: error ?? { detail: 'unavailable' } }
+      const list = data as { count: number; next: string | null; results: Array<{ id: string }> }
+      const thread = (id: number) => ({ id, title: `Thread ${id}`, url: `https://f.test/${id}` })
+      // A list that pages, or whose count disagrees with its rows, is one thread to open.
+      const groups =
+        list.next || list.count !== list.results.length
+          ? [
+              {
+                thread: thread(1),
+                route_count: list.count,
+                min_distance_m: null,
+                max_distance_m: null,
+                bounds: null,
+                route: null,
+              },
+            ]
+          : list.results.map((item, index) => ({
+              thread: thread(index + 1),
+              route_count: 1,
+              min_distance_m: null,
+              max_distance_m: null,
+              bounds: null,
+              route: item,
+            }))
+      return {
+        data: {
+          count: groups.length,
+          next: null,
+          previous: null,
+          route_count: list.count,
+          results: groups,
+        },
+        error: undefined,
+      }
+    }),
+  }
+})
+
 import type { components } from './api/generated/schema'
 import { apiClient } from './api/client'
+import { fetchThreadGroups } from './discovery/threadsApi'
 import { STORAGE_KEY, categoriesEnabled, writeUrl } from './discovery/state'
 import App from './App'
 
@@ -167,6 +219,11 @@ function mockApi(success = false) {
       error: undefined,
     }) as never
   }) as never)
+}
+
+/** A paged list arrives as one forum thread; open it to page through its routes. */
+async function openPagedThread() {
+  fireEvent.click(await screen.findByRole('button', { name: /thread 1: show \d+ routes/i }))
 }
 
 function mockRoutePages(handler: (query: Record<string, string>) => unknown) {
@@ -369,6 +426,7 @@ describe('BikeMapy route discovery', () => {
     }) as never)
     const user = userEvent.setup()
     render(<App />)
+    await openPagedThread()
 
     await user.click(await screen.findByRole('button', { name: /south ridge loop/i }))
     expect(await screen.findByRole('heading', { name: /south ridge loop/i })).toBeInTheDocument()
@@ -422,6 +480,7 @@ describe('BikeMapy route discovery', () => {
     }) as never)
     const user = userEvent.setup()
     render(<App />)
+    await openPagedThread()
     await user.click(await screen.findByRole('button', { name: /load more routes/i }))
     expect(await screen.findByText('All matching routes are loaded.')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /load more routes/i })).not.toBeInTheDocument()
@@ -466,6 +525,7 @@ describe('BikeMapy route discovery', () => {
     }) as never)
     const user = userEvent.setup()
     render(<App />)
+    await openPagedThread()
     await user.click(await screen.findByRole('button', { name: /load more routes/i }))
     expect(await screen.findByText('More routes could not be loaded.')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /south ridge loop/i })).toBeInTheDocument()
@@ -509,6 +569,7 @@ describe('BikeMapy route discovery', () => {
     }) as never)
     const user = userEvent.setup()
     render(<App />)
+    await openPagedThread()
     await user.click(await screen.findByRole('button', { name: /load more routes/i }))
     fireEvent.change(screen.getByRole('searchbox', { name: /search routes/i }), {
       target: { value: 'new' },
@@ -535,6 +596,7 @@ describe('BikeMapy route discovery', () => {
     )
     const user = userEvent.setup()
     render(<App />)
+    await openPagedThread()
     await user.click(await screen.findByRole('button', { name: /load more routes/i }))
     expect(screen.getAllByRole('button', { name: /north ridge loop/i })).toHaveLength(1)
     expect(await screen.findByText('The route results are incomplete.')).toBeInTheDocument()
@@ -554,6 +616,7 @@ describe('BikeMapy route discovery', () => {
     })
     const user = userEvent.setup()
     render(<App />)
+    await openPagedThread()
     await user.click(await screen.findByRole('button', { name: /load more routes/i }))
     await user.click(await screen.findByRole('button', { name: /load more routes/i }))
     expect(await screen.findByText('The route results are incomplete.')).toBeInTheDocument()
@@ -570,6 +633,7 @@ describe('BikeMapy route discovery', () => {
       results: [route],
     }))
     render(<App />)
+    await openPagedThread()
     expect(await screen.findByText('The route results are incomplete.')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /load more routes/i })).not.toBeInTheDocument()
     expect(screen.queryByText('All matching routes are loaded.')).not.toBeInTheDocument()
@@ -579,6 +643,7 @@ describe('BikeMapy route discovery', () => {
     vi.restoreAllMocks()
     mockRoutePages(() => ({ count: 2, next: null, previous: null, results: [route] }))
     render(<App />)
+    await openPagedThread()
     expect(await screen.findByText('The route results are incomplete.')).toBeInTheDocument()
     expect(screen.getByText('1 of 2 routes loaded')).toBeInTheDocument()
     expect(screen.queryByText('All matching routes are loaded.')).not.toBeInTheDocument()
@@ -593,6 +658,7 @@ describe('BikeMapy route discovery', () => {
       results: [route, secondRoute],
     }))
     render(<App />)
+    await openPagedThread()
     expect(await screen.findByText('The route results are incomplete.')).toBeInTheDocument()
     expect(screen.getByText('2 of 2 routes loaded')).toBeInTheDocument()
     expect(screen.queryByText('All matching routes are loaded.')).not.toBeInTheDocument()
@@ -608,6 +674,7 @@ describe('BikeMapy route discovery', () => {
     )
     const user = userEvent.setup()
     render(<App />)
+    await openPagedThread()
     await user.click(await screen.findByRole('button', { name: /load more routes/i }))
     expect(await screen.findByText('The route results are incomplete.')).toBeInTheDocument()
     expect(screen.getByText('2 of 2 routes loaded')).toBeInTheDocument()
@@ -826,6 +893,7 @@ describe('BikeMapy route discovery', () => {
 
     const user = userEvent.setup()
     render(<App />)
+    await openPagedThread()
     await user.click(await screen.findByRole('button', { name: /load more routes/i }))
     await screen.findByRole('button', { name: /loading more routes/i })
     cleanup()
@@ -1033,6 +1101,68 @@ describe('BikeMapy route discovery', () => {
     })
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: originalWidth })
     Object.defineProperty(window, 'innerHeight', { configurable: true, value: originalHeight })
+  })
+
+  it('groups routes by forum thread and opens one thread on the list and the map', async () => {
+    vi.restoreAllMocks()
+    const api = mockApi(true)
+    const listBacked = vi.mocked(fetchThreadGroups).getMockImplementation()
+    vi.mocked(fetchThreadGroups).mockImplementation(
+      async () =>
+        ({
+          data: {
+            count: 1,
+            next: null,
+            previous: null,
+            route_count: 2,
+            results: [
+              {
+                thread: { id: 7, title: 'MTB Brnensko III', url: 'https://f.test/7' },
+                route_count: 2,
+                min_distance_m: '8000.00',
+                max_distance_m: '31000.00',
+                bounds: [16.5, 49.1, 16.8, 49.3],
+                route: null,
+              },
+            ],
+          },
+          error: undefined,
+        }) as never,
+    )
+    const user = userEvent.setup()
+    render(<App />)
+    const group = await screen.findByRole('button', { name: /mtb brnensko iii: show 2 routes/i })
+    expect(group).toHaveTextContent('8.0–31.0 km')
+    expect(screen.getByText('2 routes', { selector: '.results-count' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /south ridge loop/i })).not.toBeInTheDocument()
+
+    await user.click(group)
+    expect(await screen.findByRole('button', { name: /south ridge loop/i })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'MTB Brnensko III' })).toBeInTheDocument()
+    const calls = api.mock.calls as unknown as Array<[string, { params?: { query?: object } }]>
+    const query = (path: string) =>
+      calls.filter(([called]) => called === path).map(([, options]) => options?.params?.query)
+    // The open thread's routes, all of them, on the list and alone on the map.
+    expect(query('/api/v1/routes/').at(-1)).toEqual(expect.objectContaining({ thread: '7' }))
+    expect(query('/api/v1/routes/').at(-1)).not.toHaveProperty('west')
+    await waitFor(() =>
+      expect(query('/api/v1/routes/viewport/').at(-1)).toEqual(
+        expect.objectContaining({ thread: 7 }),
+      ),
+    )
+    expect(MockMap.last?.fitBounds).toHaveBeenCalledWith(
+      [
+        [16.5, 49.1],
+        [16.8, 49.3],
+      ],
+      expect.any(Object),
+    )
+
+    await user.click(screen.getByRole('button', { name: /all threads/i }))
+    expect(
+      await screen.findByRole('button', { name: /mtb brnensko iii: show 2 routes/i }),
+    ).toBeInTheDocument()
+    if (listBacked) vi.mocked(fetchThreadGroups).mockImplementation(listBacked)
   })
 
   it('persists state in a compact shareable URL', () => {

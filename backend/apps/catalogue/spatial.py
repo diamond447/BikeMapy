@@ -481,6 +481,7 @@ _NUMERIC_FILTER_NAMES = frozenset(
         "min_ascent_m",
         "max_ascent_m",
         "year",
+        "thread",
     }
 )
 
