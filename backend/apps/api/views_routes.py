@@ -13,9 +13,6 @@ from urllib.parse import quote
 from uuid import UUID
 
 from django.conf import settings
-from django.contrib.gis.db.models.aggregates import Extent
-from django.contrib.gis.db.models.functions import Distance
-from django.contrib.gis.geos import Point
 from django.contrib.postgres.search import SearchQuery, SearchRank, SearchVector
 from django.core.exceptions import ValidationError
 from django.core.files.storage import default_storage
@@ -120,7 +117,7 @@ def primary_thread_id() -> Subquery:
     )
 
 
-def near_point(params: Any) -> Point | None:
+def near_point(params: Any) -> tuple[float, float] | None:
     raw = str(params.get("near", "") or "").strip()
     if not raw:
         return None
@@ -130,13 +127,19 @@ def near_point(params: Any) -> Point | None:
         raise ParseError("near must be 'longitude,latitude'") from exc
     if not (-180 <= longitude <= 180 and -90 <= latitude <= 90):
         raise ParseError("near is outside the world")
-    return Point(longitude, latitude, srid=4326)
+    return longitude, latitude
 
 
-def with_nearness(queryset: QuerySet[Route], point: Point) -> QuerySet[Route]:
+def with_nearness(queryset: QuerySet[Route], point: tuple[float, float]) -> QuerySet[Route]:
     """Annotate ``_near``, the distance in degrees: enough to order by, not to show."""
 
-    return queryset.annotate(_near=Distance("current_approved_version__simplified_geometry", point))
+    # GIS imports stay local: the SQLite test job runs without GDAL.
+    from django.contrib.gis.db.models.functions import Distance
+    from django.contrib.gis.geos import Point
+
+    return queryset.annotate(
+        _near=Distance("current_approved_version__simplified_geometry", Point(*point, srid=4326))
+    )
 
 
 def _source_queryset() -> QuerySet[RouteSource]:
@@ -426,6 +429,8 @@ class RouteThreadListView(APIView):
             "latest": Max("updated_at"),
         }
         if postgres:
+            from django.contrib.gis.db.models.aggregates import Extent
+
             aggregates["extent"] = Extent("current_approved_version__simplified_geometry")
         if point is not None:
             routes = with_nearness(routes, point)
