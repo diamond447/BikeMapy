@@ -20,7 +20,7 @@ dependencies = [
   "psycopg[binary]>=3.2,<4",
   "drf-spectacular>=0.28,<0.31",
   "defusedxml>=0.7.1,<1",
-  "mapy-gpx-exporter[frpc]>=0.2.1,<0.3",
+  "mapy-gpx-exporter[frpc]>=0.2.4,<0.3",
   "sentry-sdk[django]>=2,<3",
   "whitenoise>=6.9,<7",
 ]
