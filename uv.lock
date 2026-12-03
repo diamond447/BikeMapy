@@ -158,7 +158,7 @@ requires-dist = [
     { name = "gunicorn", specifier = ">=26.2,<27" },
     { name = "httpx", specifier = ">=0.28,<0.29" },
     { name = "lxml", specifier = ">=6.1,<7" },
-    { name = "mapy-gpx-exporter", extras = ["frpc"], specifier = ">=0.2.1,<0.3" },
+    { name = "mapy-gpx-exporter", extras = ["frpc"], specifier = ">=0.2.4,<0.3" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.15,<3" },
     { name = "pre-commit", marker = "extra == 'dev'", specifier = ">=4.2,<5" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.2,<4" },
@@ -727,16 +727,16 @@ wheels = [
 
 [[package]]
 name = "mapy-gpx-exporter"
-version = "0.2.1"
+version = "0.2.4"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx" },
     { name = "rich" },
     { name = "typer" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/e3/f0/108ea7ea890a6d116d2a38c8048f4baac6c9ae5f28c7d4c1bda134fcb505/mapy_gpx_exporter-0.2.1.tar.gz", hash = "sha256:3fdbd28155560219e3b2bb16d74087f99f80eb9b215851fb428d1fd8976a4dce", size = 96859, upload-time = "2026-09-03T12:44:32.387Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c3/7b/b4d0f88d6fde05c2154f57215be2b8edd03472b6292c328943ac6944e0bc/mapy_gpx_exporter-0.2.4.tar.gz", hash = "sha256:6a0142ffbc35ec6add0a4a956818212392209b8f03ca1c941c80fbaf7b8811d5", size = 100615, upload-time = "2026-12-03T13:42:31.383Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/64/76/3be008055f54e82164d5ba1b8fc2ece8f4225c432033673914dea6cc9053/mapy_gpx_exporter-0.2.1-py3-none-any.whl", hash = "sha256:0d494687d02fb498a6a3c1c9835d7ca974c9e0ff49d1fd36ac724c14ee57e6fb", size = 24502, upload-time = "2026-09-03T12:44:31.003Z" },
+    { url = "https://files.pythonhosted.org/packages/6c/57/f8eb33e4d532f542688b62304423c31e04e68f3d307a22f9e496d4c1f40e/mapy_gpx_exporter-0.2.4-py3-none-any.whl", hash = "sha256:57ffbf0188067aa04be2250383fffe9494561579d53aecca80249175e7644c37", size = 25877, upload-time = "2026-12-03T13:42:30.235Z" },
 ]
 
 [package.optional-dependencies]
