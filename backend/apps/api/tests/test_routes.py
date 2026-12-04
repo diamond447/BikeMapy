@@ -6,11 +6,11 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from time import perf_counter
-from typing import cast
+from typing import Any, cast
 from uuid import uuid4
 
 import pytest
-from django.core.cache import cache
+from django.core.cache import cache, caches
 from django.core.files.base import ContentFile
 from django.core.files.storage import default_storage
 from django.core.management import call_command
@@ -382,6 +382,7 @@ def test_viewport_responses_are_cacheable_and_revalidate(public_route: Route) ->
     public_route.display_title = "Renamed gravel loop"
     public_route.save(update_fields=["display_title", "updated_at"])
     cache.clear()
+    caches["responses"].clear()
     changed = client.get(url, HTTP_IF_NONE_MATCH=etag)
     assert changed.status_code == 200
     assert changed["ETag"] != etag
@@ -638,3 +639,48 @@ def test_year_filter_matches_the_year_a_source_post_was_published(public_route: 
     assert client.get("/api/v1/routes/?year=2019").json()["count"] == 0
     assert client.get("/api/v1/routes/?year=last").status_code == 400
     assert client.get("/api/v1/routes/?year=1800").status_code == 400
+
+
+def test_public_reads_reuse_rendered_json_until_the_catalogue_changes(
+    public_route: Route, django_assert_num_queries: Any
+) -> None:
+    from apps.catalogue.spatial import bump_spatial_cache_epoch
+
+    client = Client()
+    urls = [
+        "/api/v1/routes/viewport/?west=16.5&south=49.1&east=16.8&north=49.3&zoom=12",
+        "/api/v1/routes/?page_size=10&west=16.5&south=49.1&east=16.8&north=49.3",
+        "/api/v1/routes/threads/?page_size=10",
+    ]
+    first = [client.get(url) for url in urls]
+    assert [response.status_code for response in first] == [200, 200, 200]
+    with django_assert_num_queries(0):
+        again = [client.get(url) for url in urls]
+    assert [response.content for response in again] == [r.content for r in first]
+    assert all(response["Cache-Control"] == "public, max-age=60" for response in again)
+    # The same query in another parameter order is the same entry.
+    with django_assert_num_queries(0):
+        client.get("/api/v1/routes/?north=49.3&east=16.8&south=49.1&west=16.5&page_size=10")
+
+    public_route.display_title = "Renamed gravel loop"
+    public_route.save(update_fields=["display_title", "updated_at"])
+    bump_spatial_cache_epoch()
+    renamed = client.get(urls[1])
+    assert "Renamed gravel loop" in renamed.content.decode()
+
+
+@override_settings(PUBLIC_RESPONSE_CACHE_TTL=0)
+def test_public_response_cache_can_be_switched_off(public_route: Route) -> None:
+    client = Client()
+    url = "/api/v1/routes/?page_size=10"
+    client.get(url)
+    public_route.display_title = "Renamed gravel loop"
+    public_route.save(update_fields=["display_title", "updated_at"])
+    assert "Renamed gravel loop" in client.get(url).content.decode()
+
+
+def test_public_response_cache_keeps_errors_out(public_route: Route) -> None:
+    client = Client()
+    url = "/api/v1/routes/viewport/?west=16.5&south=49.1&east=16.8&north=49.3"  # no zoom
+    assert client.get(url).status_code == 400
+    assert client.get(url).status_code == 400

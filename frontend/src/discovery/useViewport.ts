@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from 'react'
 import { apiClient } from '../api/client'
 import type { Filters, ViewState, ViewportResponse } from './types'
 import { useDebouncedFilters } from './useDebouncedFilters'
-import { snapToTileGrid } from './viewportGrid'
+import { isZoomedOutTooFar, snapToTileGrid } from './viewportGrid'
 
 export type ViewportCopy = { mapUnavailable: string }
 
@@ -20,7 +20,9 @@ export function useViewport(
     data: ViewportResponse | null
     loading: boolean
     error: string | null
-  }>({ data: null, loading: false, error: null })
+    /** The view is wider than the API serves; no request was sent. */
+    zoomedOut: boolean
+  }>({ data: null, loading: false, error: null, zoomedOut: false })
   const requestIdRef = useRef(0)
   const requestControllerRef = useRef<AbortController | null>(null)
   const mountedRef = useRef(true)
@@ -44,6 +46,15 @@ export function useViewport(
   }, [filters])
   useEffect(() => {
     if (!ready) return
+    if (isZoomedOutTooFar(view.bounds)) {
+      requestIdRef.current += 1
+      requestControllerRef.current?.abort()
+      requestControllerRef.current = null
+      // The API would refuse this view; say so instead of failing a request.
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setState({ data: null, loading: false, error: null, zoomedOut: true })
+      return
+    }
     const requestId = ++requestIdRef.current
     const controller = new AbortController()
     requestControllerRef.current?.abort()
@@ -71,8 +82,7 @@ export function useViewport(
       ...(thread !== null ? { thread } : {}),
     }
     // Mark the external request as pending while it is in flight.
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    setState((current) => ({ ...current, loading: true, error: null }))
+    setState((current) => ({ ...current, loading: true, error: null, zoomedOut: false }))
     apiClient
       .GET('/api/v1/routes/viewport/', {
         params: { query } as never,
@@ -81,7 +91,7 @@ export function useViewport(
       .then(({ data, error }) => {
         if (!mountedRef.current || !active || requestIdRef.current !== requestId) return
         if (error || !data) throw new Error(copy.mapUnavailable)
-        setState({ data, loading: false, error: null })
+        setState({ data, loading: false, error: null, zoomedOut: false })
       })
       .catch((error: unknown) => {
         if (mountedRef.current && active && requestIdRef.current === requestId)

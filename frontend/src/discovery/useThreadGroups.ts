@@ -4,6 +4,7 @@ import type { components } from '../api/generated/schema'
 import type { Filters, ViewState } from './types'
 import { fetchThreadGroups } from './threadsApi'
 import { useDebouncedFilters } from './useDebouncedFilters'
+import { snapPoint, snapToTileGrid } from './viewportGrid'
 
 export type ThreadGroup = components['schemas']['RouteThreadGroup']
 
@@ -44,15 +45,24 @@ export function useThreadGroups(
     Object.entries(debouncedFilters.filters).forEach(([key, value]) => {
       if (value) params.set(key, value)
     })
-    params.set('near', `${view.longitude.toFixed(4)},${view.latitude.toFixed(4)}`)
+    params.set('near', snapPoint(view.longitude, view.latitude, view.zoom))
     if (viewportOnly && view.bounds) {
-      params.set('west', String(view.bounds[0]))
-      params.set('south', String(view.bounds[1]))
-      params.set('east', String(view.bounds[2]))
-      params.set('north', String(view.bounds[3]))
+      // Snapped like the map layer, so nearby views ask the same (cacheable) URL.
+      const [west, south, east, north] = snapToTileGrid(view.bounds, view.zoom)
+      params.set('west', String(west))
+      params.set('south', String(south))
+      params.set('east', String(east))
+      params.set('north', String(north))
     }
     return params.toString()
-  }, [debouncedFilters.filters, view.bounds, view.latitude, view.longitude, viewportOnly])
+  }, [
+    debouncedFilters.filters,
+    view.bounds,
+    view.latitude,
+    view.longitude,
+    view.zoom,
+    viewportOnly,
+  ])
   const waiting = !enabled || (viewportOnly && !view.bounds)
 
   useEffect(() => {

@@ -27,6 +27,19 @@ function tileLatitude(y: number, scale: number) {
   return (Math.atan(Math.sinh(Math.PI * (1 - (2 * y) / scale))) * 180) / Math.PI
 }
 
+/** True when the view is wider or taller than the API serves (zoomed out too far). */
+export function isZoomedOutTooFar(bounds: Bounds | null | undefined): boolean {
+  if (!bounds) return false
+  return bounds[2] - bounds[0] > MAX_SPAN_DEGREES || bounds[3] - bounds[1] > MAX_SPAN_DEGREES
+}
+
+/** Round a point to a grid of about a quarter tile, so nearby centres share a URL. */
+export function snapPoint(longitude: number, latitude: number, zoom: number): string {
+  const step = 360 / 2 ** clamp(Math.round(zoom) + 2, 0, 22)
+  const round = (value: number) => (Math.round(value / step) * step).toFixed(4)
+  return `${round(longitude)},${round(latitude)}`
+}
+
 export function snapToTileGrid(bounds: Bounds, zoom: number): Bounds {
   const west = clamp(bounds[0], -180, 180)
   const east = clamp(bounds[2], -180, 180)

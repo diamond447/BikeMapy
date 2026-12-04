@@ -10,6 +10,8 @@ export type MapStageProps = {
   hoveredRouteId: string | null
   loading: boolean
   error: string | null
+  /** Zoomed out further than the route data is served for. */
+  zoomedOut?: boolean
   mapError: string | null
   mapMode: 'heatmap' | 'routes' | undefined
   routeCount: number
@@ -26,6 +28,7 @@ export function MapStage({
   hoveredRouteId,
   loading,
   error,
+  zoomedOut = false,
   mapError,
   mapMode,
   routeCount,
@@ -44,26 +47,32 @@ export function MapStage({
       />
       <div className="map-vignette" aria-hidden="true" />
       <div className="map-status" role="status">
-        {loading
-          ? copy.mapLoading
-          : error
-            ? error
-            : Object.values(filters).some(Boolean) && mapMode === 'heatmap'
-              ? copy.filteredDensity
-              : mapMode === 'heatmap'
-                ? copy.density
-                : showRouteCount
-                  ? copy.routesInView(routeCount)
-                  : null}
+        {zoomedOut && !mapError
+          ? copy.mapZoomedOut
+          : loading
+            ? copy.mapLoading
+            : error
+              ? error
+              : Object.values(filters).some(Boolean) && mapMode === 'heatmap'
+                ? copy.filteredDensity
+                : mapMode === 'heatmap'
+                  ? copy.density
+                  : showRouteCount
+                    ? copy.routesInView(routeCount)
+                    : null}
       </div>
       <div className="map-empty">
-        {(mapError || error) && (
-          <>
-            <strong>{mapError ?? copy.mapPaused}</strong>
-            <button type="button" onClick={mapError ? onRetryMap : onRetryData}>
-              {mapError ? copy.retryMap : copy.tryAgain}
-            </button>
-          </>
+        {zoomedOut && !mapError ? (
+          <strong>{copy.mapZoomedOut}</strong>
+        ) : (
+          (mapError || error) && (
+            <>
+              <strong>{mapError ?? copy.mapPaused}</strong>
+              <button type="button" onClick={mapError ? onRetryMap : onRetryData}>
+                {mapError ? copy.retryMap : copy.tryAgain}
+              </button>
+            </>
+          )
         )}
       </div>
       <div className="map-legend">
