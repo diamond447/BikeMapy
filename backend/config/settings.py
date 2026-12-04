@@ -1,6 +1,7 @@
 """Django settings for local development and the production baseline."""
 
 import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -315,12 +316,16 @@ else:
             "LOCATION": "bikemapy",
         }
     }
-# Rendered public API responses (apps.api.response_cache): per process, never the
-# database cache, so large payloads stay out of PostgreSQL and the throttle buckets.
+# Rendered public API responses (apps.api.response_cache): files in the container's
+# temporary directory, shared by every web worker, never the database cache, so large
+# payloads stay out of PostgreSQL and the throttle buckets.
 CACHES["responses"] = {
-    "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
-    "LOCATION": "bikemapy-responses",
-    "OPTIONS": {"MAX_ENTRIES": int(os.getenv("PUBLIC_RESPONSE_CACHE_ENTRIES", "300"))},
+    "BACKEND": "django.core.cache.backends.filebased.FileBasedCache",
+    "LOCATION": os.getenv(
+        "PUBLIC_RESPONSE_CACHE_DIR",
+        str(Path(tempfile.gettempdir()) / "bikemapy-responses"),
+    ),
+    "OPTIONS": {"MAX_ENTRIES": int(os.getenv("PUBLIC_RESPONSE_CACHE_ENTRIES", "500"))},
 }
 PUBLIC_RESPONSE_CACHE_TTL = int(os.getenv("PUBLIC_RESPONSE_CACHE_TTL", "300"))
 CELERY_TASK_TRACK_STARTED = True
