@@ -15,7 +15,17 @@ from django.contrib.postgres.search import SearchQuery, SearchRank, SearchVector
 from django.core.exceptions import ValidationError
 from django.core.files.storage import default_storage
 from django.db import connection
-from django.db.models import Count, Exists, F, Max, Min, OuterRef, Prefetch, Q, QuerySet, Subquery
+from django.db.models import (
+    Exists,
+    F,
+    FloatField,
+    Func,
+    OuterRef,
+    Prefetch,
+    Q,
+    QuerySet,
+    Subquery,
+)
 from django.http import FileResponse, HttpResponse
 from django.shortcuts import get_object_or_404
 from drf_spectacular.types import OpenApiTypes
@@ -114,6 +124,34 @@ def primary_thread_id() -> Subquery:
         .order_by("-is_primary", F("post__posted_at").asc(nulls_last=True), "pk")
         .values("post__thread_id")[:1]
     )
+
+
+# Bounding box columns of a route's simplified line, for a thread group's extent.
+_EXTENT_FUNCTIONS = (
+    ("_xmin", "ST_XMin"),
+    ("_ymin", "ST_YMin"),
+    ("_xmax", "ST_XMax"),
+    ("_ymax", "ST_YMax"),
+)
+
+
+def _primary_threads(route_ids: list[Any]) -> dict[Any, int]:
+    """Each route's thread, as ``primary_thread_id`` picks it, in one query."""
+
+    threads: dict[Any, int] = {}
+    if not route_ids:
+        return threads
+    links = (
+        RouteSourcePost.objects.filter(source__route_id__in=route_ids)
+        .order_by(
+            "source__route_id", "-is_primary", F("post__posted_at").asc(nulls_last=True), "pk"
+        )
+        .values_list("source__route_id", "post__thread_id")
+    )
+    for route_id, thread_id in links:
+        if thread_id is not None:
+            threads.setdefault(route_id, thread_id)
+    return threads
 
 
 def near_point(params: Any) -> tuple[float, float] | None:
@@ -417,41 +455,75 @@ class RouteThreadListView(APIView):
     """
 
     def groups(self, params: Any) -> list[dict[str, Any]]:
-        filtered = filter_routes(public_route_queryset(), params)
-        routes: QuerySet[Any] = Route.objects.filter(pk__in=filtered.values("pk")).annotate(
-            _thread=primary_thread_id()
-        )
+        """Group the filtered routes by thread in Python, from one row per route.
+
+        A ``GROUP BY`` on the correlated thread subquery ran that subquery several
+        times per route and took seconds over a wide view.
+        """
+
         postgres = connection.vendor == "postgresql"
         point = near_point(params)  # validated everywhere, used where PostGIS can
         if not postgres:
             point = None
-        aggregates: dict[str, Any] = {
-            "route_count": Count("pk"),
-            "min_distance_m": Min("current_approved_version__distance_m"),
-            "max_distance_m": Max("current_approved_version__distance_m"),
-            "latest": Max("updated_at"),
-        }
+        routes = filter_routes(public_route_queryset(), params).order_by()
+        fields = ["pk", "updated_at", "current_approved_version__distance_m"]
         if postgres:
-            from django.contrib.gis.db.models.aggregates import Extent
-
-            aggregates["extent"] = Extent("current_approved_version__simplified_geometry")
+            geometry = "current_approved_version__simplified_geometry"
+            routes = routes.annotate(
+                **{
+                    name: Func(F(geometry), function=function, output_field=FloatField())
+                    for name, function in _EXTENT_FUNCTIONS
+                }
+            )
+            fields += [name for name, _ in _EXTENT_FUNCTIONS]
         if point is not None:
             routes = with_nearness(routes, point)
-            aggregates["nearest"] = Min("_near")
-        groups = list(
-            routes.filter(_thread__isnull=False).order_by().values("_thread").annotate(**aggregates)
-        )
-        if point is not None:
-            # PostGIS hands back a Distance measure; its standard value orders the groups.
-            groups.sort(
-                key=lambda group: (
-                    group["nearest"] is None,
-                    float(getattr(group["nearest"], "standard", group["nearest"]) or 0),
-                )
+            fields.append("_near")
+        rows = {row["pk"]: row for row in routes.values(*fields)}
+        threads = _primary_threads(list(rows))
+
+        groups: dict[int, dict[str, Any]] = {}
+        for pk, row in rows.items():
+            thread_id = threads.get(pk)
+            if thread_id is None:
+                continue
+            group = groups.setdefault(
+                thread_id,
+                {"_thread": thread_id, "route_ids": [], "distances": [], "boxes": [], "near": []},
             )
+            group["route_ids"].append(pk)
+            if row["current_approved_version__distance_m"] is not None:
+                group["distances"].append(row["current_approved_version__distance_m"])
+            group["latest"] = max(group.get("latest") or row["updated_at"], row["updated_at"])
+            box = tuple(row.get(name) for name, _ in _EXTENT_FUNCTIONS)
+            if postgres and None not in box:
+                group["boxes"].append(box)
+            near = row.get("_near")
+            if near is not None:
+                group["near"].append(float(getattr(near, "standard", near)))
+        for group in groups.values():
+            distances, boxes = group.pop("distances"), group.pop("boxes")
+            group["route_count"] = len(group["route_ids"])
+            group["min_distance_m"] = min(distances) if distances else None
+            group["max_distance_m"] = max(distances) if distances else None
+            group["extent"] = (
+                (
+                    min(box[0] for box in boxes),
+                    min(box[1] for box in boxes),
+                    max(box[2] for box in boxes),
+                    max(box[3] for box in boxes),
+                )
+                if boxes
+                else None
+            )
+            near = group.pop("near")
+            group["nearest"] = min(near) if near else None
+        ordered = list(groups.values())
+        if point is not None:
+            ordered.sort(key=lambda group: (group["nearest"] is None, group["nearest"] or 0))
         else:
-            groups.sort(key=lambda group: group["latest"], reverse=True)
-        return groups
+            ordered.sort(key=lambda group: group["latest"], reverse=True)
+        return ordered
 
     @cached_public_json
     def get(self, request: Request) -> Response:
@@ -459,15 +531,8 @@ class RouteThreadListView(APIView):
         paginator = RoutePagination()
         page = paginator.paginate_queryset(groups, request, view=self) or []
         threads = ForumThread.objects.in_bulk([group["_thread"] for group in page])
-        single = [group["_thread"] for group in page if group["route_count"] == 1]
-        single_routes: dict[int, Route] = {}
-        if single:
-            for route in (
-                filter_routes(public_route_queryset(), request.query_params)
-                .annotate(_thread=primary_thread_id())
-                .filter(_thread__in=single)
-            ):
-                single_routes[route._thread] = route
+        single_ids = [group["route_ids"][0] for group in page if group["route_count"] == 1]
+        single_routes = public_route_queryset().in_bulk(single_ids) if single_ids else {}
         results = []
         for group in page:
             thread = threads.get(group["_thread"])
@@ -479,7 +544,11 @@ class RouteThreadListView(APIView):
                     "min_distance_m": group["min_distance_m"],
                     "max_distance_m": group["max_distance_m"],
                     "bounds": list(extent) if extent else None,
-                    "route": single_routes.get(group["_thread"]),
+                    "route": (
+                        single_routes.get(group["route_ids"][0])
+                        if group["route_count"] == 1
+                        else None
+                    ),
                 }
             )
         response = paginator.get_paginated_response(

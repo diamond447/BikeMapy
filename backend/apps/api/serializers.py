@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from typing import Any, cast
+from typing import Any
 
 from django.urls import reverse
 from drf_spectacular.utils import extend_schema_field
@@ -185,13 +185,28 @@ class RouteSummarySerializer(serializers.ModelSerializer[Route]):
         )
         read_only_fields = fields
 
+    def _nested(
+        self, serializer_class: type[serializers.BaseSerializer[Any]], items: Any
+    ) -> list[dict[str, Any]]:
+        """Render items with one serializer per class, built once and reused per row.
+
+        Building a serializer copies and binds all its fields; doing that for every
+        row cost more than the rows themselves.
+        """
+
+        cache: dict[type[Any], Any] = self.__dict__.setdefault("_nested_serializers", {})
+        child = cache.get(serializer_class)
+        if child is None:
+            child = cache[serializer_class] = serializer_class(context=self.context)
+        return [child.to_representation(item) for item in items]
+
     @extend_schema_field(CategorySerializer(many=True))
     def get_categories(self, route: Route) -> list[dict[str, Any]]:
         links = getattr(route, "public_category_links", None)
         if links is None:
             links = route.category_links.select_related("category").all()
         categories = [link.category for link in links]
-        return cast(list[dict[str, Any]], CategorySerializer(categories, many=True).data)
+        return self._nested(CategorySerializer, categories)
 
     def get_source_status(self, route: Route) -> str:
         version = route.current_approved_version
@@ -229,10 +244,7 @@ class RouteSummarySerializer(serializers.ModelSerializer[Route]):
 
     @extend_schema_field(SourceAttributionSerializer(many=True))
     def get_sources(self, route: Route) -> list[dict[str, Any]]:
-        return cast(
-            list[dict[str, Any]],
-            SourceAttributionSerializer(self._route_sources(route), many=True).data,
-        )
+        return self._nested(SourceAttributionSerializer, self._route_sources(route))
 
 
 class RouteSerializer(RouteSummarySerializer):
@@ -304,7 +316,7 @@ class RouteSerializer(RouteSummarySerializer):
                     "similarity_score": relationship.similarity_score,
                 }
             )
-        return cast(list[dict[str, Any]], VariantSerializer(result, many=True).data)
+        return self._nested(VariantSerializer, result)
 
     @extend_schema_field(GEOJSON_GEOMETRY_SCHEMA | {"nullable": True})
     def get_geometry(self, route: Route) -> dict[str, Any] | None:

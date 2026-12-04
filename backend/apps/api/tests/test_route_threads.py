@@ -99,3 +99,41 @@ def test_near_puts_the_closest_routes_and_threads_first(threads: dict[str, Forum
     assert len(groups[0]["bounds"]) == 4
     groups = Client().get("/api/v1/routes/threads/?near=16.6,49.2").json()["results"]
     assert groups[0]["thread"]["title"] == "MTB Brnensko III"
+
+
+@pytest.mark.skipif(connection.vendor != "postgresql", reason="bounds need PostGIS")
+def test_thread_group_bounds_cover_every_route_of_the_thread(
+    threads: dict[str, ForumThread],
+) -> None:
+    groups = Client().get("/api/v1/routes/threads/").json()["results"]
+    bounds = {group["thread"]["title"]: group["bounds"] for group in groups}
+    assert bounds["MTB Brnensko III"] == pytest.approx([16.6, 49.2, 16.67, 49.25])
+    assert bounds["Olomoucko"] == pytest.approx([17.25, 49.2, 17.3, 49.25])
+
+
+def test_a_route_counts_in_the_thread_of_its_primary_post(
+    threads: dict[str, ForumThread],
+) -> None:
+    from apps.catalogue.models import RouteSourcePost
+    from apps.catalogue.spatial import bump_spatial_cache_epoch
+
+    route = Route.objects.get(slug="olomouc-a")
+    author = ForumAuthor.objects.get(username="rider")
+    earlier = ForumPost.objects.create(
+        thread=threads["brno"],
+        author=author,
+        url="https://bikeforum.example/brno#post-earlier",
+        posted_at=datetime(2020, 1, 1, tzinfo=UTC),
+    )
+    source = route.sources.get()
+    RouteSourcePost.objects.create(source=source, post=earlier)
+
+    def counts() -> dict[str, int]:
+        bump_spatial_cache_epoch()  # a fresh answer, not the cached one
+        results = Client().get("/api/v1/routes/threads/").json()["results"]
+        return {group["thread"]["title"]: group["route_count"] for group in results}
+
+    # Without a primary post, the earliest post decides the thread.
+    assert counts() == {"MTB Brnensko III": 3}
+    RouteSourcePost.objects.filter(source=source).exclude(post=earlier).update(is_primary=True)
+    assert counts() == {"MTB Brnensko III": 2, "Olomoucko": 1}
