@@ -1,7 +1,7 @@
 // Product copy is kept in one place so feature components remain presentation-focused.
 export const translations = {
   en: {
-    siteTitle: 'BikeMapy — routes with a source',
+    siteTitle: 'BikeMapy',
     siteDescription: 'Discover cycling routes shared in BikeForum discussions.',
     home: 'BikeMapy home',
     indexed: (count: number) => (count ? `${count} rides indexed` : 'Open ride archive'),
@@ -13,6 +13,7 @@ export const translations = {
     mapStartError: 'The interactive map could not start.',
     mapTilesError: 'Map tiles are unavailable. You can retry the map.',
     mapPaused: 'Map data paused',
+    mapZoomedOut: 'The map is zoomed out too far. Zoom in to see routes.',
     retryMap: 'Retry map',
     tryAgain: 'Try again',
     filteredDensity: 'Filtered route density',
@@ -169,7 +170,7 @@ export const translations = {
     independentProject: 'Independent project; no affiliation with Mapy.com.',
   },
   cs: {
-    siteTitle: 'BikeMapy — trasy se zdrojem',
+    siteTitle: 'BikeMapy',
     siteDescription: 'Objevujte cyklistické trasy sdílené v diskusích BikeFora.',
     home: 'Domů BikeMapy',
     indexed: (count: number) => (count ? `${count} tras v archivu` : 'Otevřený archiv tras'),
@@ -181,6 +182,7 @@ export const translations = {
     mapStartError: 'Interaktivní mapu se nepodařilo spustit.',
     mapTilesError: 'Dlaždice mapy nejsou dostupné. Zkuste mapu načíst znovu.',
     mapPaused: 'Data mapy pozastavena',
+    mapZoomedOut: 'Mapa je příliš oddálená. Přibližte ji, aby se zobrazily trasy.',
     retryMap: 'Načíst mapu znovu',
     tryAgain: 'Zkusit znovu',
     filteredDensity: 'Hustota filtrovaných tras',

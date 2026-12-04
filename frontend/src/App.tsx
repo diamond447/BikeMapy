@@ -430,6 +430,7 @@ function App() {
         hoveredRouteId={hoveredRouteId}
         loading={viewport.loading}
         error={viewport.error}
+        zoomedOut={viewport.zoomedOut}
         mapError={mapStage.mapError}
         mapMode={viewport.data?.mode}
         routeCount={viewport.data?.routes.length ?? 0}

@@ -356,6 +356,17 @@ def refresh_route_heatmap(
     return affected
 
 
+def catalogue_cache_version() -> str:
+    """The epochs that every change to public routes advances, as one cache-key part."""
+
+    try:
+        epoch = int(cache.get(_CACHE_EPOCH_KEY, 0) or 0)
+        filter_epoch = int(cache.get(_FILTER_CACHE_EPOCH_KEY, 0) or 0)
+    except Exception:  # pragma: no cover - cache outage is deployment-specific
+        return "0.0"
+    return f"{epoch}.{filter_epoch}"
+
+
 def bump_spatial_cache_epoch() -> int:
     try:
         cache.add(_CACHE_EPOCH_KEY, 0, timeout=None)

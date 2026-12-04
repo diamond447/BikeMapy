@@ -4,8 +4,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 from decimal import Decimal, InvalidOperation
 from pathlib import PurePosixPath
 from typing import Any
@@ -50,6 +48,7 @@ from apps.catalogue.spatial import (
 )
 
 from .pagination import RoutePagination
+from .response_cache import cached_public_json
 from .serializers import (
     RouteSerializer,
     RouteSummarySerializer,
@@ -404,6 +403,10 @@ class RouteListView(ListAPIView):
             )
         return queryset.order_by("-updated_at", "id")
 
+    @cached_public_json
+    def get(self, request: Request, *args: Any, **kwargs: Any) -> Response:
+        return super().get(request, *args, **kwargs)
+
 
 @extend_schema(parameters=ROUTE_FILTER_PARAMETERS, responses=RouteThreadGroupPageSerializer)
 class RouteThreadListView(APIView):
@@ -450,6 +453,7 @@ class RouteThreadListView(APIView):
             groups.sort(key=lambda group: group["latest"], reverse=True)
         return groups
 
+    @cached_public_json
     def get(self, request: Request) -> Response:
         groups = self.groups(request.query_params)
         paginator = RoutePagination()
@@ -581,6 +585,7 @@ class SelectedRouteView(APIView):
 class ViewportRouteView(APIView):
     """Return bounded heatmap cells or simplified route lines for a viewport."""
 
+    @cached_public_json
     def get(self, request: Request) -> Response:
         values: dict[str, float | int] = {}
         for name in ("west", "south", "east", "north"):
@@ -625,19 +630,4 @@ class ViewportRouteView(APIView):
             )
         except ValidationError as exc:
             raise ParseError(str(exc)) from exc
-        return _cacheable_response(request, result)
-
-
-def _cacheable_response(request: Request, result: dict[str, Any]) -> Response:
-    """Let browsers and the CDN reuse a viewport briefly; the ETag is a payload digest."""
-
-    digest = hashlib.sha256(
-        json.dumps(result, sort_keys=True, separators=(",", ":"), default=str).encode()
-    ).hexdigest()
-    etag = f'"{digest[:32]}"'
-    max_age = int(getattr(settings, "SPATIAL_HTTP_MAX_AGE", 60))
-    headers = {"ETag": etag, "Cache-Control": f"public, max-age={max_age}"}
-    if_none_match = request.headers.get("If-None-Match", "")
-    if etag in {value.strip().removeprefix("W/") for value in if_none_match.split(",")}:
-        return Response(status=status.HTTP_304_NOT_MODIFIED, headers=headers)
-    return Response(result, headers=headers)
+        return Response(result)

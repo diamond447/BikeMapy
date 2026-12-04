@@ -315,6 +315,14 @@ else:
             "LOCATION": "bikemapy",
         }
     }
+# Rendered public API responses (apps.api.response_cache): per process, never the
+# database cache, so large payloads stay out of PostgreSQL and the throttle buckets.
+CACHES["responses"] = {
+    "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+    "LOCATION": "bikemapy-responses",
+    "OPTIONS": {"MAX_ENTRIES": int(os.getenv("PUBLIC_RESPONSE_CACHE_ENTRIES", "300"))},
+}
+PUBLIC_RESPONSE_CACHE_TTL = int(os.getenv("PUBLIC_RESPONSE_CACHE_TTL", "300"))
 CELERY_TASK_TRACK_STARTED = True
 CELERY_TASK_TIME_LIMIT = 60 * 10
 CELERY_TASK_ALWAYS_EAGER = not BACKGROUND_JOBS_ENABLED or env_bool(

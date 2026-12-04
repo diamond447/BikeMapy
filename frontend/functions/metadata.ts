@@ -1,4 +1,4 @@
-import { routeUrl, socialImageUrl } from '../src/siteMetadata'
+import { routeUrl } from '../src/siteMetadata'
 
 export type PublicRoute = {
   id: string
@@ -85,7 +85,6 @@ export function renderRouteDocument(
   const title = `${route.title} · BikeMapy`
   const description = `${route.title}. Discover this cycling route and its source in BikeMapy.`
   const canonical = routeUrl(publicOrigin, route.id, route.slug)
-  const image = socialImageUrl(publicOrigin)
   const tags = [
     `<title>${escapeHtml(title)}</title>`,
     metadataTag('name', 'description', description),
@@ -94,15 +93,9 @@ export function renderRouteDocument(
     metadataTag('property', 'og:type', 'article'),
     metadataTag('property', 'og:site_name', 'BikeMapy'),
     metadataTag('property', 'og:url', canonical),
-    metadataTag('property', 'og:image', image),
-    metadataTag('property', 'og:image:alt', `${route.title} — BikeMapy route preview`),
-    metadataTag('property', 'og:image:type', 'image/png'),
-    metadataTag('property', 'og:image:width', '1200'),
-    metadataTag('property', 'og:image:height', '630'),
-    metadataTag('name', 'twitter:card', 'summary_large_image'),
+    metadataTag('name', 'twitter:card', 'summary'),
     metadataTag('name', 'twitter:title', title),
     metadataTag('name', 'twitter:description', description),
-    metadataTag('name', 'twitter:image', image),
     `<link rel="canonical" href="${escapeHtml(canonical)}" />`,
   ].join('\n    ')
   const cleanHtml = removeMetadata(html)

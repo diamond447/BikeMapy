@@ -52,7 +52,8 @@ describe('Pages metadata functions', () => {
       'https://rides.example.test',
     )
     expect(html).toContain('<title>South &lt;Ridge&gt; · BikeMapy</title>')
-    expect(html).toContain('property="og:image" content="https://rides.example.test/og-image.png"')
+    expect(html).not.toContain('og:image')
+    expect(html).toContain('name="twitter:card" content="summary"')
     expect(html).toContain('rel="canonical" href="https://rides.example.test/?route=')
     expect(html).not.toContain('content="generic"')
   })

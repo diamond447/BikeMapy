@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { snapToTileGrid, type Bounds } from './viewportGrid'
+import { isZoomedOutTooFar, snapPoint, snapToTileGrid, type Bounds } from './viewportGrid'
 
 const prague: Bounds = [14.35, 50.03, 14.52, 50.12]
 
@@ -45,5 +45,21 @@ describe('snapToTileGrid', () => {
     expect(north).toBeLessThanOrEqual(85.06)
     expect(west).toBeLessThan(east)
     expect(south).toBeLessThan(north)
+  })
+})
+
+describe('isZoomedOutTooFar', () => {
+  it('flags views wider or taller than the API serves', () => {
+    expect(isZoomedOutTooFar(prague)).toBe(false)
+    expect(isZoomedOutTooFar(null)).toBe(false)
+    expect(isZoomedOutTooFar([-60, 30, 60, 60])).toBe(true)
+    expect(isZoomedOutTooFar([10, -50, 20, 60])).toBe(true)
+  })
+})
+
+describe('snapPoint', () => {
+  it('gives nearby centres the same rounded point', () => {
+    expect(snapPoint(14.4301, 50.0801, 12)).toBe(snapPoint(14.4312, 50.0808, 12))
+    expect(snapPoint(14.43, 50.08, 12)).not.toBe(snapPoint(14.53, 50.08, 12))
   })
 })

@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { apiClient } from '../api/client'
 import type { Filters, Route, ViewState } from './types'
 import { useDebouncedFilters } from './useDebouncedFilters'
+import { snapToTileGrid } from './viewportGrid'
 
 export type RouteListState = {
   routes: Route[]
@@ -75,13 +76,15 @@ export function useRouteList(
     })
     if (thread !== null) params.set('thread', String(thread))
     if (viewportOnly && view.bounds) {
-      params.set('west', String(view.bounds[0]))
-      params.set('south', String(view.bounds[1]))
-      params.set('east', String(view.bounds[2]))
-      params.set('north', String(view.bounds[3]))
+      // Snapped like the map layer, so nearby views ask the same (cacheable) URL.
+      const [west, south, east, north] = snapToTileGrid(view.bounds, view.zoom)
+      params.set('west', String(west))
+      params.set('south', String(south))
+      params.set('east', String(east))
+      params.set('north', String(north))
     }
     return params.toString()
-  }, [debouncedFilters.filters, thread, view.bounds, viewportOnly])
+  }, [debouncedFilters.filters, thread, view.bounds, view.zoom, viewportOnly])
 
   useEffect(() => {
     mountedRef.current = true

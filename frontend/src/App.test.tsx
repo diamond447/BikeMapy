@@ -970,7 +970,14 @@ describe('BikeMapy route discovery', () => {
       expect(
         api.mock.calls.some((call) => {
           const [path, options] = call as [string, { params?: { query?: Record<string, unknown> } }]
-          return path === '/api/v1/routes/' && options.params?.query?.west === '16'
+          const query = options.params?.query ?? {}
+          // Snapped outward to the tile grid, so nearby views share one cacheable URL.
+          return (
+            path === '/api/v1/routes/' &&
+            Number(query.west) <= 16 &&
+            Number(query.west) > 15 &&
+            Number(query.east) >= 17
+          )
         }),
       ).toBe(true)
     })
