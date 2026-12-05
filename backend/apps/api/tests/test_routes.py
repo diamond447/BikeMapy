@@ -732,3 +732,26 @@ def test_viewport_keeps_no_second_copy_beside_the_response_cache(
     with override_settings(PUBLIC_RESPONSE_CACHE_TTL=0):
         assert Client().get(url).status_code == 200
     assert [key for key in keys if key.startswith("bikemapy:spatial:viewport:")]
+
+    # Signed-in requests skip the response cache, so they keep the result cache.
+    from django.contrib.auth import get_user_model
+
+    keys.clear()
+    cache.clear()  # the request above left this very result cached
+    signed_in = Client()
+    signed_in.force_login(get_user_model().objects.create_user("owner"))
+    assert signed_in.get(url).status_code == 200
+    assert [key for key in keys if key.startswith("bikemapy:spatial:viewport:")]
+
+
+def test_browse_precision_follows_the_simplification_tolerance() -> None:
+    from apps.catalogue.spatial import browse_geojson_precision
+
+    assert [browse_geojson_precision(zoom) for zoom in (8, 10, 11, 14, 16, 17)] == [
+        4,
+        4,
+        5,
+        5,
+        6,
+        6,
+    ]

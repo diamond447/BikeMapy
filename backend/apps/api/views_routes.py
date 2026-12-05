@@ -704,9 +704,11 @@ class ViewportRouteView(APIView):
                 limits=SpatialQueryLimits(max_routes=max_routes, max_cells=max_cells),
                 candidate_queryset=filtered_routes,
                 filter_inputs=filter_inputs,
-                # The rendered response is cached already; a second, pickled copy of
-                # the same result only cost time (and rows in lean mode's cache table).
-                use_cache=int(getattr(settings, "PUBLIC_RESPONSE_CACHE_TTL", 300)) <= 0,
+                # An anonymous response is cached rendered already; a second, pickled
+                # copy only cost time (and rows in lean mode's cache table). Signed-in
+                # requests skip that cache, so they keep this one.
+                use_cache=int(getattr(settings, "PUBLIC_RESPONSE_CACHE_TTL", 300)) <= 0
+                or request.user.is_authenticated,
             )
         except ValidationError as exc:
             raise ParseError(str(exc)) from exc

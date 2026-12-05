@@ -39,16 +39,16 @@ def _setting(name: str, default: Any) -> Any:
     return getattr(settings, name, default)
 
 
-# Six decimals are about 0.1 m, below the simplification tolerance.
 def browse_geojson_precision(zoom: int) -> int:
-    """Decimal places for browse lines at ``zoom``: well below one screen pixel.
+    """Decimal places for browse lines at ``zoom``: the fewest whose rounding step
+    stays under a quarter of that zoom's simplification tolerance.
 
-    One pixel is about 0.0014 degrees at zoom 10 and 0.00009 at zoom 14, so four
-    and five places keep every visible detail. Six places made the lines a third
-    larger to send, encode and parse for nothing.
+    Four places up to zoom 10, five to zoom 14, six only for finer stored zooms;
+    a fixed six made the lines a third larger to send, encode and parse.
     """
 
-    return 4 if zoom <= 10 else 5
+    step_degrees = simplification_tolerance_m(zoom) / 111_320.0 / 4
+    return max(0, math.ceil(-math.log10(step_degrees)))
 
 
 def browse_zooms() -> tuple[int, ...]:
