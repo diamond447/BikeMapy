@@ -172,8 +172,11 @@ def test_gpx_download_uses_backend_origin_and_serves_only_existing_payload(
         missing = Client().get(f"/api/v1/routes/{public_route.pk}/gpx/")
         assert missing.status_code == 404
         default_storage.save("gpx/public-api-route.gpx", ContentFile(b"<gpx />"))
-        response = Client().get(f"/api/v1/routes/{public_route.pk}/gpx/")
+        with CaptureQueriesContext(connection) as queries:
+            response = Client().get(f"/api/v1/routes/{public_route.pk}/gpx/")
     assert response.status_code == 200
+    # One route row with its storage key; no list prefetches.
+    assert len(queries.captured_queries) == 1
     assert response["Content-Type"] == "application/gpx+xml"
     assert "attachment" in response["Content-Disposition"]
     streamed_response = cast(StreamingHttpResponse, response)
@@ -684,3 +687,49 @@ def test_public_response_cache_keeps_errors_out(public_route: Route) -> None:
     url = "/api/v1/routes/viewport/?west=16.5&south=49.1&east=16.8&north=49.3"  # no zoom
     assert client.get(url).status_code == 400
     assert client.get(url).status_code == 400
+
+
+def _decimals(coordinates: Any) -> int:
+    if isinstance(coordinates, list):
+        return max((_decimals(item) for item in coordinates), default=0)
+    text = repr(float(coordinates))
+    return len(text.split(".")[1].rstrip("0")) if "." in text else 0
+
+
+@pytest.mark.skipif(not _GIS_AVAILABLE, reason="requires the PostGIS geometry backend")
+def test_viewport_lines_carry_only_the_decimals_the_zoom_can_show(public_route: Route) -> None:
+    from django.contrib.gis.geos import LineString
+
+    line = LineString((16.61234567, 49.21234567), (16.71234567, 49.25432198), srid=4326)
+    RouteBrowseGeometry.objects.filter(version_id=public_route.current_approved_version_id).update(
+        geometry=line
+    )
+    client = Client()
+    base = "/api/v1/routes/viewport/?west=16.5&south=49.1&east=16.8&north=49.3&zoom="
+    for zoom, places in ((9, 4), (12, 5)):
+        routes = client.get(base + str(zoom)).json()["routes"]
+        assert routes
+        coordinates = routes[0]["geometry"]["coordinates"]
+        assert _decimals(coordinates) == places
+        assert coordinates[0] == [round(16.61234567, places), round(49.21234567, places)]
+
+
+def test_viewport_keeps_no_second_copy_beside_the_response_cache(
+    public_route: Route, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from apps.catalogue import spatial
+
+    keys: list[str] = []
+    original_set = spatial.cache.set
+
+    def recording_set(key: str, *args: Any, **kwargs: Any) -> Any:
+        keys.append(key)
+        return original_set(key, *args, **kwargs)
+
+    monkeypatch.setattr(spatial.cache, "set", recording_set)
+    url = "/api/v1/routes/viewport/?west=16.5&south=49.1&east=16.8&north=49.3&zoom=12"
+    assert Client().get(url).status_code == 200
+    assert not [key for key in keys if key.startswith("bikemapy:spatial:viewport:")]
+    with override_settings(PUBLIC_RESPONSE_CACHE_TTL=0):
+        assert Client().get(url).status_code == 200
+    assert [key for key in keys if key.startswith("bikemapy:spatial:viewport:")]

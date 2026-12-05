@@ -612,7 +612,15 @@ class RouteGpxDownloadView(APIView):
 
     def get(self, request: Request, route_id: UUID) -> Response:
         del request
-        route = get_object_or_404(public_route_queryset(), pk=route_id)
+        # Only the slug and the storage key: none of the list's prefetches.
+        route = get_object_or_404(
+            Route.objects.filter(
+                lifecycle=RouteLifecycle.PUBLISHED, current_approved_version__isnull=False
+            )
+            .select_related("current_approved_version")
+            .only("slug", "current_approved_version__original_gpx_storage_key"),
+            pk=route_id,
+        )
         version = route.current_approved_version
         if version is None or not version.original_gpx_storage_key:
             return Response({"detail": "GPX download is unavailable."}, status=404)
@@ -696,6 +704,9 @@ class ViewportRouteView(APIView):
                 limits=SpatialQueryLimits(max_routes=max_routes, max_cells=max_cells),
                 candidate_queryset=filtered_routes,
                 filter_inputs=filter_inputs,
+                # The rendered response is cached already; a second, pickled copy of
+                # the same result only cost time (and rows in lean mode's cache table).
+                use_cache=int(getattr(settings, "PUBLIC_RESPONSE_CACHE_TTL", 300)) <= 0,
             )
         except ValidationError as exc:
             raise ParseError(str(exc)) from exc
