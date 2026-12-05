@@ -39,8 +39,16 @@ def _setting(name: str, default: Any) -> Any:
     return getattr(settings, name, default)
 
 
-# Six decimals are about 0.1 m, below the simplification tolerance.
-BROWSE_GEOJSON_PRECISION = 6
+def browse_geojson_precision(zoom: int) -> int:
+    """Decimal places for browse lines at ``zoom``: the fewest whose rounding step
+    stays under a quarter of that zoom's simplification tolerance.
+
+    Four places up to zoom 10, five to zoom 14, six only for finer stored zooms;
+    a fixed six made the lines a third larger to send, encode and parse.
+    """
+
+    step_degrees = simplification_tolerance_m(zoom) / 111_320.0 / 4
+    return max(0, math.ceil(-math.log10(step_degrees)))
 
 
 def browse_zooms() -> tuple[int, ...]:
@@ -783,9 +791,10 @@ def _query_routes(
         from django.contrib.gis.db.models.functions import AsGeoJSON
 
         # DISTINCT ON keeps only the closest stored zoom of each version.
+        precision = browse_geojson_precision(browse_zoom)
         annotated_browse_rows = (
             browse_rows.distinct("version_id")
-            .annotate(_geometry_json=AsGeoJSON("geometry", precision=BROWSE_GEOJSON_PRECISION))
+            .annotate(_geometry_json=AsGeoJSON("geometry", precision=precision))
             .values("version_id", "_geometry_json")
         )
         for browse in annotated_browse_rows:
@@ -841,11 +850,13 @@ def query_viewport(
     limits: SpatialQueryLimits | None = None,
     candidate_queryset: QuerySet[Route] | None = None,
     filter_inputs: Mapping[str, Any] | None = None,
+    use_cache: bool = True,
 ) -> dict[str, Any]:
     """Return heatmap cells or simplified lines for a bounded viewport.
 
     Pass the ``filter_inputs`` a ``candidate_queryset`` was built from to make
-    the result cacheable.
+    the result cacheable. ``use_cache=False`` skips this result cache, for a caller
+    that caches the rendered response itself.
     """
 
     _validate_bounds(west, south, east, north)
@@ -856,12 +867,16 @@ def query_viewport(
         max_cells=int(_setting("SPATIAL_MAX_CELLS_PER_QUERY", 10_000)),
     )
     bounds = (west, south, east, north)
-    cache_key = _viewport_cache_key(
-        bounds=bounds,
-        zoom=zoom,
-        limits=limits,
-        candidate_queryset=candidate_queryset,
-        filter_inputs=filter_inputs,
+    cache_key = (
+        _viewport_cache_key(
+            bounds=bounds,
+            zoom=zoom,
+            limits=limits,
+            candidate_queryset=candidate_queryset,
+            filter_inputs=filter_inputs,
+        )
+        if use_cache
+        else None
     )
     if cache_key is not None:
         cached = cache.get(cache_key)
