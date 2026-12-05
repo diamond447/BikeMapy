@@ -717,16 +717,15 @@ def test_viewport_lines_carry_only_the_decimals_the_zoom_can_show(public_route: 
 def test_viewport_keeps_no_second_copy_beside_the_response_cache(
     public_route: Route, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from apps.catalogue import spatial
-
     keys: list[str] = []
-    original_set = spatial.cache.set
+    original_set = cache.set
 
     def recording_set(key: str, *args: Any, **kwargs: Any) -> Any:
         keys.append(key)
         return original_set(key, *args, **kwargs)
 
-    monkeypatch.setattr(spatial.cache, "set", recording_set)
+    # spatial.py uses this same default cache object.
+    monkeypatch.setattr(cache, "set", recording_set)
     url = "/api/v1/routes/viewport/?west=16.5&south=49.1&east=16.8&north=49.3&zoom=12"
     assert Client().get(url).status_code == 200
     assert not [key for key in keys if key.startswith("bikemapy:spatial:viewport:")]
