@@ -25,6 +25,7 @@ from django.db.models import (
     Q,
     QuerySet,
     Subquery,
+    Value,
 )
 from django.http import FileResponse, HttpResponse
 from django.shortcuts import get_object_or_404
@@ -168,14 +169,23 @@ def near_point(params: Any) -> tuple[float, float] | None:
 
 
 def with_nearness(queryset: QuerySet[Route], point: tuple[float, float]) -> QuerySet[Route]:
-    """Annotate ``_near``, the distance in degrees: enough to order by, not to show."""
+    """Annotate ``_near``, the planar distance in degrees: enough to order by, not to show.
+
+    Django's ``Distance`` on SRID 4326 is ``ST_DistanceSphere``, which over a wide view
+    cost more than a second for distances that only rank routes.
+    """
 
     # GIS imports stay local: the SQLite test job runs without GDAL.
-    from django.contrib.gis.db.models.functions import Distance
+    from django.contrib.gis.db.models import GeometryField
     from django.contrib.gis.geos import Point
 
     return queryset.annotate(
-        _near=Distance("current_approved_version__simplified_geometry", Point(*point, srid=4326))
+        _near=Func(
+            F("current_approved_version__simplified_geometry"),
+            Value(Point(*point, srid=4326), output_field=GeometryField(srid=4326)),
+            function="ST_Distance",
+            output_field=FloatField(),
+        )
     )
 
 

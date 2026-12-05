@@ -137,3 +137,15 @@ def test_a_route_counts_in_the_thread_of_its_primary_post(
     assert counts() == {"MTB Brnensko III": 3}
     RouteSourcePost.objects.filter(source=source).exclude(post=earlier).update(is_primary=True)
     assert counts() == {"MTB Brnensko III": 2, "Olomoucko": 1}
+
+
+@pytest.mark.skipif(connection.vendor != "postgresql", reason="distance needs PostGIS")
+def test_near_ranks_by_planar_distance_not_the_sphere(threads: dict[str, ForumThread]) -> None:
+    from django.test.utils import CaptureQueriesContext
+
+    with CaptureQueriesContext(connection) as queries:
+        Client().get("/api/v1/routes/threads/?near=17.3,49.2")
+        Client().get("/api/v1/routes/?near=17.3,49.2")
+    sql = " ".join(query["sql"] for query in queries.captured_queries)
+    assert "ST_Distance(" in sql
+    assert "ST_DistanceSphere" not in sql
