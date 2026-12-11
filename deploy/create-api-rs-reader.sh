@@ -1,12 +1,8 @@
 #!/usr/bin/env bash
 # Create, or update, the read-only PostgreSQL role api-rs connects as, from
-# API_RS_POSTGRES_USER and API_RS_POSTGRES_PASSWORD in deploy/.env.production.
-# Safe to run again: it only sets the password and the read-only grants.
-#
-# The role reads through the built-in pg_read_all_data role, so the database
-# holds no grants for it: dumps, restores and the restore drill stay as they
-# are. Membership lives in the cluster, so run this again after restoring into
-# a new database volume.
+# API_RS_POSTGRES_USER and API_RS_POSTGRES_PASSWORD in deploy/.env.production
+# (deploy/api-rs-reader.sql has the grants). Safe to run again; run it after
+# every migration and restore, since grants go with the tables they are on.
 set -Eeuo pipefail
 
 deploy_dir="$(dirname "$0")"
@@ -36,19 +32,22 @@ if [[ ! "$password" =~ ^[A-Za-z0-9_.~+/=-]{24,}$ ]]; then
   exit 1
 fi
 
-# The SQL goes over stdin, so the password is never in a process list.
-$COMPOSE exec -T db psql --username="$owner" --dbname="$database" \
-  --set=ON_ERROR_STOP=1 --quiet <<SQL
-DO \$\$
-BEGIN
-  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '$reader') THEN
-    CREATE ROLE $reader;
-  END IF;
-END
-\$\$;
-ALTER ROLE $reader WITH LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE
-  NOREPLICATION NOBYPASSRLS PASSWORD '$password';
-GRANT pg_read_all_data TO $reader;
-ALTER ROLE $reader SET default_transaction_read_only = on;
-SQL
-echo "Role $reader can read $database. Restart api-rs to connect as it: $COMPOSE up -d api-rs"
+# PostgreSQL stores a SCRAM verifier either way; sending one means no server
+# log can ever show the password itself.
+verifier="$(API_RS_PASSWORD="$password" python3 -c '
+import base64, hashlib, hmac, os
+password, salt, rounds = os.environ["API_RS_PASSWORD"].encode(), os.urandom(16), 4096
+salted = hashlib.pbkdf2_hmac("sha256", password, salt, rounds)
+client = hmac.new(salted, b"Client Key", "sha256").digest()
+server = hmac.new(salted, b"Server Key", "sha256").digest()
+b64 = lambda raw: base64.b64encode(raw).decode()
+print(f"SCRAM-SHA-256${rounds}:{b64(salt)}${b64(hashlib.sha256(client).digest())}:{b64(server)}")
+')"
+
+# Over stdin, so neither value is in a process list.
+{
+  printf "SET api_rs.reader = '%s';\nSET api_rs.password = '%s';\n" "$reader" "$verifier"
+  cat "$deploy_dir/api-rs-reader.sql"
+} | $COMPOSE exec -T db psql --username="$owner" --dbname="$database" \
+  --set=ON_ERROR_STOP=1 --quiet
+echo "Role $reader can read the catalogue of $database."

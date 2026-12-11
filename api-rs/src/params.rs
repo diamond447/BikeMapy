@@ -85,6 +85,14 @@ pub fn decimal(raw: &str, name: &str) -> Result<f64, Rejection> {
         && digits
             .chars()
             .all(|c| c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '+' | '-'));
+    // PostgreSQL's numeric overflows long before `Decimal` does (`1e-17000`),
+    // and Django then fails; leave such numbers to it.
+    let exponent = digits.split_once(['e', 'E']).map_or(0, |(_, exponent)| {
+        python_int(exponent).ok().flatten().unwrap_or(0)
+    });
+    if plain && (digits.len() > 100 || exponent.unsigned_abs() > 1000) {
+        return Err(python_only());
+    }
     match digits.parse::<f64>() {
         // A finite `Decimal` beyond `f64` (`1e999`): Django decides.
         Ok(number) if plain && !number.is_finite() => Err(python_only()),
@@ -204,6 +212,11 @@ mod tests {
             assert_eq!(decimal(text, "x"), Err(invalid.clone()), "{text:?}");
         }
         assert!(not_implemented(decimal("1_000", "x")));
+        assert!(not_implemented(decimal("1e-17000", "x")));
+        assert!(not_implemented(decimal(
+            &format!("0.{}1", "0".repeat(200)),
+            "x"
+        )));
         assert!(not_implemented(decimal("1e999", "x")));
         assert!(not_implemented(decimal("٣", "x")));
     }

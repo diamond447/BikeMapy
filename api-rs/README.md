@@ -41,7 +41,13 @@ has:
   DRF answers with another renderer or 406;
 - more than 1000 query parameters (`DATA_UPLOAD_MAX_NUMBER_FIELDS`);
 - numbers only Python reads (`1_000`, non-ASCII digits, a value too large for
-  a float) and searches over 200 characters.
+  a float), numbers PostgreSQL's numeric overflows on (`1e-17000`), NUL
+  characters, and searches over 200 characters;
+- a path the router does not know, such as one nginx matched decoded
+  (`/api/v1/%72outes/`).
+
+OPTIONS (CORS preflights and DRF's metadata) and HEAD on the API root answer
+405, which nginx also hands to Django.
 
 Any database error, and any request that runs over `API_RS_REQUEST_TIMEOUT_MS`
 (default 10 s; each statement is cut at `API_RS_STATEMENT_TIMEOUT_MS`, default
@@ -54,7 +60,10 @@ Numbers, `page`, `page_size` and `near` are parsed as Python's `int()`,
 `Decimal()` and `float()` parse them (surrounding whitespace, signs, `NaN`,
 saturation of huge page sizes), so they give the same results and error
 messages. JSON fields PostgreSQL builds are compacted to the bytes DRF's
-renderer writes, so the `ETag` of a response is the same on both sides.
+renderer writes, U+2028 and U+2029 are escaped as DRF escapes them, and
+coordinates and thread bounds are written as Python writes floats (`16.0`,
+`1e-05`; whole numbers stay integers in the viewport, as Django parses them),
+so the `ETag` of a response is the same on both sides.
 
 Filters follow `filter_routes` in `backend/apps/api/views_routes.py`: the same
 SQL expressions (so the full-text and trigram indexes of migration 0005 serve
@@ -94,12 +103,13 @@ Configuration uses the backend's variable names, so both can read
 limits, `USE_X_FORWARDED_HOST`, `DJANGO_DEBUG`, `DJANGO_ALLOWED_HOSTS`,
 `DJANGO_MEDIA_ROOT` (default `/app/storage/media`) and `GPX_INTERNAL_REDIRECT`.
 Its own: `API_RS_BIND` (default `0.0.0.0:8001`), `API_RS_DB_MAX_CONNECTIONS`
-(default 5), `API_RS_STATEMENT_TIMEOUT_MS` (default 8000),
+(default 10), `API_RS_STATEMENT_TIMEOUT_MS` (default 8000),
 `API_RS_REQUEST_TIMEOUT_MS` (default 10000) and `API_RS_LOG` (default `info`).
 A blank number counts as unset. In production, `deploy/compose.api-rs.yml`
 passes only these, and `API_RS_POSTGRES_USER`/`API_RS_POSTGRES_PASSWORD` as
-`POSTGRES_USER`/`POSTGRES_PASSWORD` when they are set (a read-only role, see
-`deploy/create-api-rs-reader.sh`).
+`POSTGRES_USER`/`POSTGRES_PASSWORD`: a read-only role with `SELECT` on the
+catalogue tables (`deploy/api-rs-reader.sql`), which the parity tests run as
+too, so a table read without a grant fails them.
 
 ## Parity with Django
 
@@ -168,13 +178,16 @@ Nginx. That file sends every public read to it: the API root, the list,
   and `500` pass through.
 - A GPX download's `X-Accel-Redirect` goes to the internal `/_protected_gpx/`
   location, as Django's does.
-- A per-client limit of 5 requests/s with a burst of 60, keyed by
-  `CF-Connecting-IP`, answers `429` with a JSON `detail` and `Retry-After`.
-  Django keeps its own throttle for everything else.
+- A per-client limit of 2 requests/s with a burst of 60 and 8 in flight,
+  keyed by `CF-Connecting-IP`, answers `429` with a JSON `detail` and
+  `Retry-After`. Django keeps its own throttle for everything else.
+- Raw `"`, `<`, `>` or bytes outside ASCII in the request line, which the HTTP
+  parser of api-rs refuses, go to Django.
+- Nginx buffers api-rs answers, so slow clients do not hold api-rs.
 - Nginx resolves `api-rs` per request through Docker's DNS, so it starts and
   serves without api-rs; the proxy does not depend on it.
 - `X-BikeMapy-Upstream: api-rs` or `django` tells which side answered; the
-  access log records it with `upstream_status` (`503, 200` is a fallback) and
+  access log records it with `upstream_status` (`503 : 200` is a fallback) and
   `upstream_time`.
 
 `backend/apps/api/tests/test_rust_parity.py` also runs the production Nginx

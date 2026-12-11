@@ -103,6 +103,9 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/v1/routes/by-slug/{slug}/", get(detail_by_slug))
         .route("/api/v1/routes/{route_id}/geometry/", get(geometry_view))
         .route("/api/v1/routes/{route_id}/gpx/", get(gpx_view))
+        // nginx matches its location on the decoded path but passes the raw
+        // one (`/api/v1/%72outes/`), which only Django resolves.
+        .fallback(|| async { outside_patterns() })
         .layer(axum::middleware::from_fn_with_state(
             Arc::clone(&state),
             request_timeout,
@@ -112,7 +115,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             django_only,
         ))
         .layer(cors)
-        // Outermost, so CORS preflights carry the headers too, as in Django.
+        .layer(axum::middleware::from_fn(methods_left_to_django))
         .layer(axum::middleware::from_fn_with_state(
             Arc::clone(&state),
             security_headers,
@@ -124,6 +127,19 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         .with_graceful_shutdown(shutdown())
         .await?;
     Ok(())
+}
+
+/// OPTIONS (DRF's metadata, django-cors-headers' preflight answer) and HEAD on
+/// the API root (`require_GET`) answer 405, so nginx hands them to Django.
+async fn methods_left_to_django(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let method = request.method();
+    if method == Method::OPTIONS || (method == Method::HEAD && request.uri().path() == "/api/v1/") {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    next.run(request).await
 }
 
 /// Requests Django answers in a way api-rs does not reproduce get 501, so nginx
@@ -153,6 +169,11 @@ async fn django_only(
     }
     if query.split('&').count() > 1000 {
         return rejected(Rejection::NotImplemented("this many query fields"));
+    }
+    // PostgreSQL refuses NUL in text, so Django fails on it; api-rs leaves that
+    // to Django rather than send the query.
+    if query.to_ascii_lowercase().contains("%00") {
+        return rejected(Rejection::NotImplemented("NUL characters"));
     }
     next.run(request).await
 }
@@ -214,35 +235,41 @@ async fn shutdown() {
 }
 
 /// django-cors-headers with `CORS_ALLOWED_ORIGINS` and the preview regex; the
-/// public API is read without credentials.
+/// public API is read without credentials. Preflights never get here: Django
+/// answers every OPTIONS (`methods_left_to_django`).
 fn cors_layer(config: &Config) -> CorsLayer {
-    let origins = config.cors_origins.clone();
+    let origins: Vec<(String, String)> = config
+        .cors_origins
+        .iter()
+        .filter_map(|origin| split_origin(origin))
+        .collect();
     let regex = config.cors_origin_regex.clone();
-    // django-cors-headers' default methods, headers and preflight max-age.
     CorsLayer::new()
-        .allow_methods([
-            Method::DELETE,
-            Method::GET,
-            Method::OPTIONS,
-            Method::PATCH,
-            Method::POST,
-            Method::PUT,
-        ])
-        .allow_headers([
-            header::ACCEPT,
-            header::AUTHORIZATION,
-            header::CONTENT_TYPE,
-            header::USER_AGENT,
-            header::HeaderName::from_static("x-csrftoken"),
-            header::HeaderName::from_static("x-requested-with"),
-        ])
-        .max_age(std::time::Duration::from_secs(86_400))
+        .vary([header::ORIGIN])
         .allow_origin(AllowOrigin::predicate(move |origin: &HeaderValue, _| {
             origin.to_str().is_ok_and(|origin| {
-                origins.iter().any(|allowed| allowed == origin)
+                split_origin(origin).is_some_and(|split| origins.contains(&split))
                     || regex.as_ref().is_some_and(|regex| regex.is_match(origin))
             })
         }))
+}
+
+/// The scheme (lowercased) and netloc `urlsplit()` finds, which
+/// django-cors-headers compares with `CORS_ALLOWED_ORIGINS`.
+fn split_origin(origin: &str) -> Option<(String, String)> {
+    let (scheme, rest) = origin.split_once(':')?;
+    let valid = scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    if !valid {
+        return None;
+    }
+    let netloc = rest
+        .strip_prefix("//")
+        .map(|rest| rest.split(['/', '?', '#']).next().unwrap_or_default())
+        .unwrap_or_default();
+    Some((scheme.to_ascii_lowercase(), netloc.to_owned()))
 }
 
 /// What Django's `SecurityMiddleware` and `XFrameOptionsMiddleware` add, with
@@ -258,11 +285,6 @@ async fn security_headers(
         .get("x-forwarded-proto")
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.split(',').next().unwrap_or_default().trim() == "https");
-    // django-cors-headers answers a preflight before XFrameOptionsMiddleware.
-    let preflight = request.method() == Method::OPTIONS
-        && request
-            .headers()
-            .contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
     if secure && !state.debug {
@@ -281,9 +303,6 @@ async fn security_headers(
         ),
         (header::X_FRAME_OPTIONS, "DENY"),
     ] {
-        if preflight && name == header::X_FRAME_OPTIONS {
-            continue;
-        }
         headers
             .entry(name)
             .or_insert(HeaderValue::from_static(value));
@@ -463,9 +482,36 @@ fn plain_json(body: &serde_json::value::RawValue) -> Response {
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
         )],
-        body.get().to_owned(),
+        escape_line_separators(body.get().as_bytes().to_vec()),
     )
         .into_response()
+}
+
+/// DRF's `JSONRenderer` writes U+2028 and U+2029 as escapes; PostgreSQL and
+/// serde_json write them raw. In valid JSON they only occur inside strings.
+fn escape_line_separators(body: Vec<u8>) -> Vec<u8> {
+    if !body.windows(2).any(|pair| pair == [0xE2, 0x80]) {
+        return body;
+    }
+    let mut escaped = Vec::with_capacity(body.len() + 16);
+    let mut i = 0;
+    while i < body.len() {
+        match body.get(i..i + 3) {
+            Some([0xE2, 0x80, 0xA8]) => {
+                escaped.extend_from_slice(b"\\u2028");
+                i += 3;
+            }
+            Some([0xE2, 0x80, 0xA9]) => {
+                escaped.extend_from_slice(b"\\u2029");
+                i += 3;
+            }
+            _ => {
+                escaped.push(body[i]);
+                i += 1;
+            }
+        }
+    }
+    escaped
 }
 
 /// `SelectedRouteView`.
@@ -554,6 +600,7 @@ async fn threads_view(
 /// The headers of `cached_public_json`: a public max-age and an ETag that
 /// answers a matching `If-None-Match` with 304.
 fn cached_json(body: Vec<u8>, request_headers: &HeaderMap, max_age: u32) -> Response {
+    let body = escape_line_separators(body);
     let digest = Sha256::digest(&body);
     let hex: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
     let etag = format!("\"{hex}\"");
@@ -562,9 +609,11 @@ fn cached_json(body: Vec<u8>, request_headers: &HeaderMap, max_age: u32) -> Resp
         .get(header::IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| {
-            value
-                .split(',')
-                .any(|candidate| candidate.trim().trim_start_matches("W/") == etag)
+            value.split(',').any(|candidate| {
+                // Django's `removeprefix("W/")`: one prefix, not every one.
+                let candidate = candidate.trim();
+                candidate.strip_prefix("W/").unwrap_or(candidate) == etag
+            })
         });
     let status = if not_modified {
         StatusCode::NOT_MODIFIED

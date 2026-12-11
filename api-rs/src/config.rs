@@ -88,7 +88,7 @@ impl Config {
                 .parse()
                 .map_err(|e| format!("API_RS_BIND: {e}"))?,
             database,
-            max_connections: number("API_RS_DB_MAX_CONNECTIONS", 5)?,
+            max_connections: number("API_RS_DB_MAX_CONNECTIONS", 10)?,
             cors_origins: text("CORS_ALLOWED_ORIGINS", "http://localhost:5173")
                 .split(',')
                 .filter(|origin| !origin.is_empty())

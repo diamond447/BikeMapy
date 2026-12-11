@@ -67,10 +67,29 @@ def _free_port() -> int:
         return int(probe.getsockname()[1])
 
 
-@contextmanager
-def _serve(**extra_env: str) -> Iterator[str]:
-    """Run the binary against the test database, with `extra_env` on top."""
+READER = ("bikemapy_parity_reader", "parity-reader-password")
 
+
+def _create_reader() -> None:
+    """The read-only role of deploy/api-rs-reader.sql, which every test runs as,
+    so a table api-rs reads without a grant fails here."""
+
+    sql = (Path(__file__).parents[4] / "deploy" / "api-rs-reader.sql").read_text()
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT set_config('api_rs.reader', %s, false), "
+            "set_config('api_rs.password', %s, false)",
+            READER,
+        )
+        cursor.execute(sql)
+
+
+@contextmanager
+def _serve(ready: str = "/health/ready/", **extra_env: str) -> Iterator[str]:
+    """Run the binary against the test database as the read-only role, with
+    `extra_env` on top."""
+
+    _create_reader()
     settings = connection.settings_dict
     port = _free_port()
     env = {
@@ -87,8 +106,8 @@ def _serve(**extra_env: str) -> Iterator[str]:
         POSTGRES_HOST=settings["HOST"] or "localhost",
         POSTGRES_PORT=str(settings["PORT"] or 5432),
         POSTGRES_DB=settings["NAME"],
-        POSTGRES_USER=settings["USER"],
-        POSTGRES_PASSWORD=settings["PASSWORD"],
+        POSTGRES_USER=READER[0],
+        POSTGRES_PASSWORD=READER[1],
         **extra_env,
     )
     process = subprocess.Popen([BINARY], env=env)
@@ -97,7 +116,7 @@ def _serve(**extra_env: str) -> Iterator[str]:
         deadline = time.monotonic() + 15
         while True:
             try:
-                with urllib.request.urlopen(base + "/health/ready/", timeout=2) as response:
+                with urllib.request.urlopen(base + ready, timeout=2) as response:
                     if response.status == 200:
                         break
             except OSError:
@@ -238,7 +257,18 @@ def _assert_same(
     if body != django.content:
         rust_json, django_json = json.loads(body), django.json()
         assert rust_json == django_json, _differences(rust_json, django_json)[:5]
-        raise AssertionError(f"same JSON, other bytes: {body[:300]!r} != {django.content[:300]!r}")
+        at = next(
+            (
+                i
+                for i, pair in enumerate(zip(body, django.content, strict=False))
+                if pair[0] != pair[1]
+            ),
+            min(len(body), len(django.content)),
+        )
+        window = slice(max(0, at - 80), at + 80)
+        raise AssertionError(
+            f"same JSON, other bytes at {at}: {body[window]!r} != {django.content[window]!r}"
+        )
     for name in ("Content-Type", "Cache-Control", "ETag"):
         assert (name, answer.get(name)) == (name, django.get(name))
 
@@ -1048,6 +1078,12 @@ def test_parameters_read_as_python_reads_them(
         "/api/v1/routes/%FF/gpx/",
         # More fields than DATA_UPLOAD_MAX_NUMBER_FIELDS.
         f"{ROUTES}?" + "&".join(f"f{index}=1" for index in range(1001)),
+        # What PostgreSQL refuses, where Django fails: NUL, numeric overflow.
+        f"{ROUTES}?search=a%00b",
+        f"{ROUTES}?min_distance=1e-17000",
+        # A raw path nginx's location matched decoded.
+        "/api/v1/%72outes/",
+        "/api/v1/routes/x/%67eometry/",
     ],
 )
 def test_what_only_django_reads_is_left_to_it(rust_api: str, path: str) -> None:
@@ -1084,37 +1120,106 @@ def test_hosts_and_formats_django_answers_differently_are_left_to_it(
         _assert_same(rust_api, ROUTES, Client().get(ROUTES, headers=headers), headers=headers)
 
 
-def test_database_failures_answer_503_for_the_django_fallback(catalogue: None) -> None:
-    with _serve(API_RS_STATEMENT_TIMEOUT_MS="1") as base:
+@pytest.mark.parametrize("timeout", ["API_RS_STATEMENT_TIMEOUT_MS", "API_RS_REQUEST_TIMEOUT_MS"])
+def test_database_failures_and_timeouts_answer_503_for_the_django_fallback(
+    catalogue: None, timeout: str
+) -> None:
+    # Readiness itself needs longer than 1 ms of request time.
+    with _serve(ready="/health/live/", **{timeout: "1"}) as base:
         query = "/api/v1/routes/threads/?search=okruh"
         status, body, _ = _raw(base, query)
         assert status == 503
         assert json.loads(body) == {"detail": "Service temporarily unavailable, try again later."}
-        # Health probes need no query beyond SELECT 1, which ends in time.
         assert _raw(base, "/health/live/")[0] == 200
 
 
-def test_cors_preflight_matches_django(rust_api: str) -> None:
-    headers = {
-        "Origin": "http://localhost:5173",
-        "Access-Control-Request-Method": "GET",
-        "Access-Control-Request-Headers": "content-type",
-    }
-    request = urllib.request.Request(rust_api + ROUTES, method="OPTIONS", headers=headers)
+def test_health_survives_a_short_statement_timeout(catalogue: None) -> None:
+    # The readiness probe needs no query beyond SELECT 1, which ends in time.
+    with _serve(API_RS_STATEMENT_TIMEOUT_MS="1") as base:
+        assert _raw(base, "/health/ready/")[0] == 200
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "headers"),
+    [
+        # django-cors-headers answers preflights, DRF other OPTIONS (metadata).
+        (
+            "OPTIONS",
+            ROUTES,
+            {"Origin": "http://localhost:5173", "Access-Control-Request-Method": "GET"},
+        ),
+        (
+            "OPTIONS",
+            ROUTES,
+            {"Origin": "https://evil.example", "Access-Control-Request-Method": "GET"},
+        ),
+        ("OPTIONS", ROUTES, {}),
+        ("OPTIONS", "/api/v1/", {}),
+        # `api_root` is `require_GET`.
+        ("HEAD", "/api/v1/", {}),
+    ],
+)
+def test_methods_django_answers_are_left_to_it(
+    rust_api: str, method: str, path: str, headers: dict[str, str]
+) -> None:
+    request = urllib.request.Request(rust_api + path, method=method, headers=headers)
+    with pytest.raises(urllib.error.HTTPError) as error:
+        urllib.request.urlopen(request, timeout=10)
+    assert error.value.code == 405
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "http://localhost:5173",
+        "http://localhost:5173/",
+        "HTTP://localhost:5173",
+        "http://localhost:5174",
+    ],
+)
+def test_cors_origins_match_as_django_compares_them(
+    rust_api: str, catalogue: None, origin: str
+) -> None:
+    headers = {"Origin": origin}
+    django = Client().get(ROUTES, headers=headers)
+    request = urllib.request.Request(rust_api + ROUTES, headers={"Host": "testserver", **headers})
     with urllib.request.urlopen(request, timeout=10) as response:
         rust = response.headers
-    django = Client().options(ROUTES, headers=headers)
-    assert django.status_code == 200
+    assert rust.get("Access-Control-Allow-Origin") == django.get("Access-Control-Allow-Origin")
 
-    def listed(value: str | None) -> set[str]:
-        return {item.strip().lower() for item in (value or "").split(",") if item.strip()}
 
-    for name in ("Access-Control-Allow-Headers", "Access-Control-Allow-Methods"):
-        assert listed(rust.get(name)) == listed(django.get(name)), name
-    for name in (
-        "Access-Control-Allow-Origin",
-        "Access-Control-Max-Age",
-        "X-Frame-Options",
-        "X-Content-Type-Options",
-    ):
-        assert rust.get(name) == django.get(name), name
+def test_only_one_weak_prefix_is_read_from_if_none_match(rust_api: str, catalogue: None) -> None:
+    etag = Client().get(ROUTES)["ETag"]
+    for candidate, status in [(f"W/{etag}", 304), (f"W/W/{etag}", 200)]:
+        django = Client().get(ROUTES, headers={"If-None-Match": candidate})
+        request = urllib.request.Request(
+            rust_api + ROUTES, headers={"Host": "testserver", "If-None-Match": candidate}
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=10) as response:
+                rust_status = response.status
+        except urllib.error.HTTPError as error:
+            rust_status = error.code
+        assert rust_status == django.status_code == status, candidate
+
+
+def test_line_separators_whole_coordinates_and_ties_match_django(catalogue: None) -> None:
+    """U+2028 in titles (DRF escapes it), whole-number coordinates (Python floats
+    in the geometry), and thread groups that tie on their update time."""
+
+    route = _route(
+        "whole",
+        [[16.0, 49.2], [16.6, 49.00001], [0.00001, 49.25]],
+        display_title="Okruh\u2028kolem\u2029Brna",
+    )
+    Route.objects.update(updated_at=datetime(2026, 1, 1, tzinfo=PRAGUE))
+    with _serve() as base:
+        for path in [
+            ROUTES,
+            f"{ROUTES}{route.id}/",
+            f"{ROUTES}{route.id}/?include=geometry",
+            f"{ROUTES}{route.id}/geometry/",
+            f"{VIEWPORT}?{BRNO}&zoom=12",
+            THREADS,
+        ]:
+            _assert_same(base, path, Client().get(path))

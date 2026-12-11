@@ -57,7 +57,7 @@ restore_previous_database() {
   if (( rollback_db_ready )) && [[ -s "$before_db_file" ]]; then
     $COMPOSE start $stores >/dev/null 2>&1 || true
     $COMPOSE exec -T db pg_restore --username="$POSTGRES_USER" --clean --if-exists \
-      --no-owner --dbname="$POSTGRES_DB" "/backup/$before_db_file_name" \
+      --no-owner --no-privileges --dbname="$POSTGRES_DB" "/backup/$before_db_file_name" \
       || echo "WARNING: automatic database rollback failed; restore $before_db_file manually" >&2
   fi
 }
@@ -79,12 +79,18 @@ docker run --rm -v "${GPX_VOLUME}:/data:ro" -v "$BACKUP_DIR:/backup" alpine \
 test -s "$BACKUP_DIR/$before_file_name.part"
 mv -f "$BACKUP_DIR/$before_file_name.part" "$before_file"
 rollback_gpx_ready=1
+# Without grants: the api-rs reader may not exist in this cluster yet, and its
+# grants are made again below.
 $COMPOSE exec -T db pg_restore --username="$POSTGRES_USER" --clean --if-exists \
-  --no-owner --dbname="$POSTGRES_DB" "/backup/db-${BACKUP_ID}.dump"
+  --no-owner --no-privileges --dbname="$POSTGRES_DB" "/backup/db-${BACKUP_ID}.dump"
 docker run --rm -v "${GPX_VOLUME}:/data" -v "$BACKUP_DIR:/backup:ro" alpine \
   sh -c 'find /data -mindepth 1 -maxdepth 1 -exec rm -rf {} + && tar xzf "/backup/gpx-'"$BACKUP_ID"'.tar.gz" -C /data'
 test -s "$before_file"
 test -s "$before_db_file"
+if [[ " $writers " == *" api-rs "* ]]; then
+  COMPOSE="$COMPOSE" bash "$(dirname "$0")/create-api-rs-reader.sh" \
+    || echo "WARNING: api-rs reader grants failed; run deploy/create-api-rs-reader.sh" >&2
+fi
 $COMPOSE up -d $writers proxy
 trap - ERR
 echo "Restore completed; pre-restore GPX archive: $before_file; verify /health/ready/ and representative route reads before reopening traffic"

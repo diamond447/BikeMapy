@@ -29,6 +29,6 @@ pub async fn route(pool: &PgPool, id: Uuid) -> sqlx::Result<Selected> {
     Ok(match row {
         None => Selected::Missing("['public route was not found']"),
         Some((_, _, false)) => Selected::Missing("['public route has no geometry']"),
-        Some((_, json, true)) => Selected::Found(crate::summary::raw_json(&json)?),
+        Some((_, json, true)) => Selected::Found(crate::summary::raw_geojson(&json)?),
     })
 }

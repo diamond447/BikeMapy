@@ -232,11 +232,12 @@ def test_compose_wrapper_adds_the_lean_override_only_when_enabled(
     assert files[0].endswith("compose.production.yml"), "overlays must follow the base file"
 
 
-@pytest.mark.parametrize(("lean", "reader"), [(False, False), (True, False), (False, True)])
+@pytest.mark.parametrize(("lean", "reader"), [(False, True), (True, True), (False, False)])
 def test_api_rs_overlay_adds_a_locked_down_read_only_service(
     tmp_path: Path, lean: bool, reader: bool
 ) -> None:
-    """api-rs needs only the database, publishes on loopback and runs without privileges."""
+    """api-rs needs only the database, publishes on loopback, runs without privileges
+    and connects as the read-only role, never as the owner."""
     docker = shutil.which("docker")
     if docker is None:
         pytest.skip("Docker is required to render the production Compose model")
@@ -244,10 +245,9 @@ def test_api_rs_overlay_adds_a_locked_down_read_only_service(
     root = Path(__file__).parents[3]
     env_file = tmp_path / ".env.production"
     example = (root / "deploy" / ".env.production.example").read_text()
-    if reader:
-        example = example.replace(
-            "API_RS_POSTGRES_USER=\n", "API_RS_POSTGRES_USER=bikemapy_reader\n"
-        ).replace("API_RS_POSTGRES_PASSWORD=\n", "API_RS_POSTGRES_PASSWORD=reader-password\n")
+    assert "API_RS_POSTGRES_USER=bikemapy_reader\n" in example
+    if not reader:
+        example = example.replace("API_RS_POSTGRES_PASSWORD=", "API_RS_POSTGRES_PASSWORD_UNSET=")
     env_file.write_text(f"BIKEMAPY_ENV_FILE={env_file}\n{example}")
     # Compose takes these from the shell before the env file; keep the test's own out.
     overlay = (root / "deploy" / "compose.api-rs.yml").read_text()
@@ -273,6 +273,10 @@ def test_api_rs_overlay_adds_a_locked_down_read_only_service(
         timeout=15,
         env=environment,
     )
+    if not reader:
+        assert result.returncode != 0
+        assert "run deploy/create-api-rs-reader.sh" in result.stderr
+        return
     assert result.returncode == 0, result.stderr
     services = json.loads(result.stdout)["services"]
     if lean:
@@ -283,6 +287,7 @@ def test_api_rs_overlay_adds_a_locked_down_read_only_service(
     assert api_rs["read_only"] is True
     assert api_rs["cap_drop"] == ["ALL"]
     assert api_rs["security_opt"] == ["no-new-privileges:true"]
+    assert (api_rs["mem_limit"], api_rs["pids_limit"]) == ("536870912", 256)
     assert api_rs["depends_on"].keys() == {"db"}
     env = api_rs["environment"]
     assert env["API_RS_BIND"] == "0.0.0.0:8001"
@@ -295,16 +300,10 @@ def test_api_rs_overlay_adds_a_locked_down_read_only_service(
         "5432",
         "bikemapy",
     )
-    if reader:
-        assert (env["POSTGRES_USER"], env["POSTGRES_PASSWORD"]) == (
-            "bikemapy_reader",
-            "reader-password",
-        )
-    else:
-        assert (env["POSTGRES_USER"], env["POSTGRES_PASSWORD"]) == (
-            "bikemapy",
-            "replace-with-a-random-password",
-        )
+    assert (env["POSTGRES_USER"], env["POSTGRES_PASSWORD"]) == (
+        "bikemapy_reader",
+        "replace-with-another-random-password",
+    )
     # Passed as the env file has them, so api-rs reads what Django reads.
     assert env["DJANGO_DEBUG"] == "false"
     assert env["DJANGO_ALLOWED_HOSTS"] == "api.example.invalid,backend"

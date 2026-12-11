@@ -65,6 +65,12 @@ def _stub(name: str) -> ThreadingHTTPServer:
                 status = int(query["fail"][0])
             self._answer(status)
 
+        def do_HEAD(self) -> None:  # noqa: N802 - http.server API
+            self.send_response(200)
+            self.send_header("X-Stub", name)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
         def do_POST(self) -> None:  # noqa: N802 - http.server API
             length = int(self.headers.get("Content-Length") or 0)
             self.rfile.read(length)
@@ -128,7 +134,7 @@ def _start_nginx(tmp_path: Path, *, api_rs_port: int, django_port: int, routes: 
         .replace("/etc/nginx/proxy_params", str(DEPLOY / "proxy_params"))
         .replace("http://backend:8000", f"http://127.0.0.1:{django_port}")
         .replace("listen 80;", f"listen 127.0.0.1:{port};")
-        .replace("access_log /dev/stdout json;", "access_log off;")
+        .replace("access_log /dev/stdout json;", f"access_log {tmp_path / 'access.log'} json;")
         .replace("error_log /dev/stderr warn;", f"error_log {tmp_path / 'error.log'} warn;")
     )
     (tmp_path / "nginx.conf").write_text(config)
@@ -154,6 +160,18 @@ def _raw(port: int, path: str, data: bytes | None = None) -> tuple[int, bytes, M
             return response.status, response.read(), response.headers
     except urllib.error.HTTPError as error:
         return error.code, error.read(), error.headers
+
+
+def _send(port: int, request_line: bytes) -> tuple[int, bytes]:
+    """A request urllib would refuse or re-encode, sent as written."""
+
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as connection:
+        connection.sendall(request_line + b"\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        answer = b""
+        while chunk := connection.recv(65536):
+            answer += chunk
+    head, _, body = answer.partition(b"\r\n\r\n")
+    return int(head.split()[1]), body
 
 
 def _get(port: int, path: str, data: bytes | None = None) -> tuple[int, dict[str, object], Message]:
@@ -211,6 +229,35 @@ def test_what_api_rs_could_not_answer_falls_back_to_django(nginx: int) -> None:
     # A 500 is not hidden: api-rs answers 503 for everything it hands over.
     status, body, _ = _get(nginx, "/api/v1/routes/?fail=500")
     assert (status, body["from"]) == (500, "api-rs")
+
+
+@pytest.mark.parametrize("query", [b'q="x"', b"q=<x>", b"q=\xc5\x99", b"q=\xff"])
+def test_queries_the_api_rs_parser_refuses_go_to_django(nginx: int, query: bytes) -> None:
+    status, body = _send(nginx, b"GET /api/v1/routes/?" + query + b" HTTP/1.1")
+    assert (status, json.loads(body)["from"]) == (200, "django")
+
+
+def test_head_requests_go_to_api_rs(nginx: int) -> None:
+    request = urllib.request.Request(f"http://127.0.0.1:{nginx}/api/v1/routes/", method="HEAD")
+    with urllib.request.urlopen(request, timeout=5) as response:
+        assert response.headers["X-Stub"] == "api-rs"
+
+
+def test_the_access_log_shows_fallbacks_without_addresses(nginx: int, tmp_path: Path) -> None:
+    _get(nginx, "/api/v1/routes/")
+    _get(nginx, "/api/v1/routes/?fail=503")
+    _get(nginx, "/api/schema/")
+    deadline = time.monotonic() + 5
+    log = next(tmp_path.glob("nginx-*/access.log"))
+    while len(lines := log.read_text().splitlines()) < 3 and time.monotonic() < deadline:
+        time.sleep(0.05)
+    served, fallback, django = (json.loads(line) for line in lines[:3])
+    assert (served["upstream"], served["upstream_status"]) == ("api-rs", "200")
+    # What docs/deployment.md counts: only a fallback names django.
+    assert (fallback["upstream"], fallback["upstream_status"]) == ("django", "503 : 200")
+    assert (django["upstream"], django["upstream_status"]) == ("", "200")
+    assert all(entry["remote"] == "-" for entry in (served, fallback, django))
+    assert "127.0.0.1" not in log.read_text()
 
 
 def test_client_errors_from_api_rs_pass_through(nginx: int) -> None:
@@ -297,7 +344,7 @@ def test_without_the_routes_file_nginx_serves_everything_from_django(
 def test_a_burst_beyond_the_limit_is_throttled_with_json(nginx: int) -> None:
     answers = [_get(nginx, VIEWPORT) for _ in range(80)]
     throttled = [answer for answer in answers if answer[0] == 429]
-    assert throttled, "60 burst + 5 r/s must throttle 80 immediate requests"
+    assert throttled, "60 burst + 2 r/s must throttle 80 immediate requests"
     _, body, headers = throttled[0]
     assert body == {"detail": "Request was throttled."}
     assert headers["Retry-After"] == "1"

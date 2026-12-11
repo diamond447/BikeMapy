@@ -17,10 +17,10 @@ services:
       POSTGRES_HOST: ${POSTGRES_HOST-db}
       POSTGRES_PORT:
       POSTGRES_DB:
-      # The read-only role from deploy/create-api-rs-reader.sh when the env file
-      # names it, else the owner role Django uses.
-      POSTGRES_USER: ${API_RS_POSTGRES_USER:-${POSTGRES_USER:-bikemapy}}
-      POSTGRES_PASSWORD: ${API_RS_POSTGRES_PASSWORD:-${POSTGRES_PASSWORD:-}}
+      # The read-only role of deploy/create-api-rs-reader.sh, never the owner
+      # (a superuser in the PostGIS image).
+      POSTGRES_USER: ${API_RS_POSTGRES_USER:?Set API_RS_POSTGRES_USER and run deploy/create-api-rs-reader.sh}
+      POSTGRES_PASSWORD: ${API_RS_POSTGRES_PASSWORD:?Set API_RS_POSTGRES_PASSWORD and run deploy/create-api-rs-reader.sh}
       DJANGO_DEBUG:
       DJANGO_ALLOWED_HOSTS:
       DJANGO_MEDIA_ROOT:
@@ -41,6 +41,10 @@ services:
       API_RS_REQUEST_TIMEOUT_MS:
       API_RS_LOG:
     read_only: true
+    # Bodies are built in memory (a wide viewport is megabytes); nginx buffers
+    # them and limits clients, and this caps the rest.
+    mem_limit: 512m
+    pids_limit: 256
     volumes:
       # GPX downloads check that the payload exists (and, without
       # GPX_INTERNAL_REDIRECT, read it); Django and the workers write it.

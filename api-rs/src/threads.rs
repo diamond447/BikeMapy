@@ -164,8 +164,25 @@ struct GroupOut {
     route_count: usize,
     min_distance_m: Option<String>,
     max_distance_m: Option<String>,
+    #[serde(serialize_with = "python_bounds")]
     bounds: Option<[f64; 4]>,
     route: Option<Box<RawValue>>,
+}
+
+/// Floats as DRF writes them (`1e-05`, where serde_json writes `0.00001`).
+fn python_bounds<S: serde::Serializer>(
+    bounds: &Option<[f64; 4]>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let Some(bounds) = bounds else {
+        return serializer.serialize_none();
+    };
+    let numbers = bounds
+        .iter()
+        .map(|number| RawValue::from_string(crate::summary::python_repr(*number)))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(serde::ser::Error::custom)?;
+    serde::Serialize::serialize(&numbers, serializer)
 }
 
 #[derive(Serialize)]

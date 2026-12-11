@@ -204,8 +204,10 @@ pub async fn query(pool: &PgPool, spatial: &Spatial, request: &Request) -> sqlx:
     let max_routes = request.max_routes as usize;
     let mut routes = Vec::with_capacity(candidates.min(max_routes));
     for (id, slug, title, geometry) in rows.into_iter().take(candidates.min(max_routes)) {
-        let geometry =
-            RawValue::from_string(geometry).map_err(|e| sqlx::Error::Decode(e.into()))?;
+        // Django parses this PostGIS text with `json.loads`: whole numbers stay
+        // integers, the rest become Python floats (`1e-05`, not `0.00001`).
+        let geometry = RawValue::from_string(crate::summary::python_floats(&geometry, true))
+            .map_err(|e| sqlx::Error::Decode(e.into()))?;
         routes.push(RouteLine {
             id,
             slug,

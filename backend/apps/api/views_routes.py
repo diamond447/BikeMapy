@@ -475,7 +475,9 @@ class RouteThreadListView(APIView):
         point = near_point(params)  # validated everywhere, used where PostGIS can
         if not postgres:
             point = None
-        routes = filter_routes(public_route_queryset(), params).order_by()
+        # Route id order makes groups that tie on their sort key come out in a
+        # stable order (api-rs uses the same one).
+        routes = filter_routes(public_route_queryset(), params).order_by("pk")
         fields = ["pk", "updated_at", "current_approved_version__distance_m"]
         if postgres:
             geometry = "current_approved_version__simplified_geometry"
