@@ -29,3 +29,4 @@ staticfiles/
 storage/
 launch-evidence/
 openapi.yaml
+api-rs/target/

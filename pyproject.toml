@@ -47,6 +47,7 @@ addopts = "--strict-markers --cov=backend/apps --cov=backend/config --cov-report
 markers = [
   "benchmark: opt-in representative spatial query benchmark",
   "redis: opt-in integration test requiring a running Redis cache",
+  "rust_parity: compares the api-rs binary (BIKEMAPY_API_RS_BIN) with Django on PostGIS",
   "sqlite: runs only on the SQLite quality backend; CI runs these in the backend job",
 ]
 

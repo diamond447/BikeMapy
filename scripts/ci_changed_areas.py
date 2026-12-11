@@ -18,6 +18,7 @@ BACKEND_FILES = frozenset(
     {"pyproject.toml", "uv.lock", "docker-compose.yml", ".dockerignore", ".env.example", "Makefile"}
 )
 FRONTEND_PREFIXES = ("frontend/",)
+API_RS_PREFIXES = ("api-rs/",)
 WORKFLOW_PREFIXES = (".github/",)
 
 
@@ -28,17 +29,20 @@ def classify(paths: Iterable[str]) -> dict[str, bool]:
     backend = any(path.startswith(BACKEND_PREFIXES) or path in BACKEND_FILES for path in paths)
     frontend = any(path.startswith(FRONTEND_PREFIXES) for path in paths)
     workflows = any(path.startswith(WORKFLOW_PREFIXES) for path in paths)
+    api_rs = any(path.startswith(API_RS_PREFIXES) for path in paths)
     return {
         "backend": backend or workflows,
         "frontend": frontend or workflows,
         # Workflow-only changes skip Playwright.
         "e2e": frontend,
         "api_contract": backend or frontend or workflows,
+        # The Rust API reads the schema Django migrates, so backend changes count.
+        "api_rs": api_rs or backend or workflows,
     }
 
 
 def all_changed() -> dict[str, bool]:
-    return {"backend": True, "frontend": True, "e2e": True, "api_contract": True}
+    return {"backend": True, "frontend": True, "e2e": True, "api_contract": True, "api_rs": True}
 
 
 def changed_paths(base: str, head: str) -> list[str]:

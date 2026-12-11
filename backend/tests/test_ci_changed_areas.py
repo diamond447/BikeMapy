@@ -12,23 +12,51 @@ from scripts.ci_changed_areas import all_changed, changed_paths, classify, main
     [
         (
             ["frontend/package.json", "frontend/pnpm-lock.yaml"],
-            {"backend": False, "frontend": True, "e2e": True, "api_contract": True},
+            {
+                "backend": False,
+                "frontend": True,
+                "e2e": True,
+                "api_contract": True,
+                "api_rs": False,
+            },
         ),
         (
             ["uv.lock"],
-            {"backend": True, "frontend": False, "e2e": False, "api_contract": True},
+            {
+                "backend": True,
+                "frontend": False,
+                "e2e": False,
+                "api_contract": True,
+                "api_rs": True,
+            },
         ),
         (
             [".github/workflows/ci.yml"],
-            {"backend": True, "frontend": True, "e2e": False, "api_contract": True},
+            {"backend": True, "frontend": True, "e2e": False, "api_contract": True, "api_rs": True},
+        ),
+        (
+            ["api-rs/src/main.rs"],
+            {
+                "backend": False,
+                "frontend": False,
+                "e2e": False,
+                "api_contract": False,
+                "api_rs": True,
+            },
         ),
         (
             ["docs/architecture.md", "README.md"],
-            {"backend": False, "frontend": False, "e2e": False, "api_contract": False},
+            {
+                "backend": False,
+                "frontend": False,
+                "e2e": False,
+                "api_contract": False,
+                "api_rs": False,
+            },
         ),
         (
             ["deploy/restore.sh", "frontend/src/App.tsx"],
-            {"backend": True, "frontend": True, "e2e": True, "api_contract": True},
+            {"backend": True, "frontend": True, "e2e": True, "api_contract": True, "api_rs": True},
         ),
     ],
 )
@@ -50,6 +78,7 @@ def test_runs_outside_pull_requests_report_every_area(
         "frontend=true",
         "e2e=true",
         "api_contract=true",
+        "api_rs=true",
     ]
 
 
