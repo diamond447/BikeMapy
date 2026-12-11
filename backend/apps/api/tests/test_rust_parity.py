@@ -13,18 +13,32 @@ import socket
 import subprocess
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Iterator
+from datetime import datetime
 from decimal import Decimal
 from email.message import Message
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 from django.db import connection
 from django.test import Client
 
 from apps.catalogue.fields import _GIS_AVAILABLE
-from apps.catalogue.models import ForumAuthor, ForumPost, ForumThread, ProcessingStatus, Route
+from apps.catalogue.models import (
+    Category,
+    ForumAuthor,
+    ForumPost,
+    ForumThread,
+    LoopStatus,
+    ProcessingStatus,
+    Route,
+    RouteCategory,
+    RouteSource,
+    RouteSourceMerge,
+)
 from apps.catalogue.services import approve_version, record_route_version, register_source
 
 BINARY = os.environ.get("BIKEMAPY_API_RS_BIN", "")
@@ -83,13 +97,33 @@ def rust_api() -> Iterator[str]:
         process.wait(timeout=10)
 
 
-def _route(slug: str, coordinates: list[list[float]], **titles: str) -> Route:
-    author, _ = ForumAuthor.objects.get_or_create(username="parity-author")
+PRAGUE = ZoneInfo("Europe/Prague")
+
+
+def _route(
+    slug: str,
+    coordinates: list[list[float]],
+    *,
+    author: str = "parity-author",
+    forum_title: str = "",
+    locality: str = "",
+    posted_at: datetime | None = None,
+    distance_m: str = "10000.00",
+    ascent_m: str = "100.00",
+    loop_status: str = LoopStatus.UNKNOWN,
+    **titles: str,
+) -> Route:
+    forum_author, _ = ForumAuthor.objects.get_or_create(username=author)
     thread = ForumThread.objects.create(
-        url=f"https://bikeforum.example/thread/{slug}", title=f"Thread {slug}"
+        url=f"https://bikeforum.example/thread/{slug}",
+        title=forum_title or f"Thread {slug}",
+        locality=locality,
     )
     post = ForumPost.objects.create(
-        thread=thread, author=author, url=f"https://bikeforum.example/thread/{slug}#post-1"
+        thread=thread,
+        author=forum_author,
+        url=f"https://bikeforum.example/thread/{slug}#post-1",
+        posted_at=posted_at,
     )
     route = Route.objects.create(slug=slug, lifecycle="published", **titles)
     source, _ = register_source(route=route, post=post, mapy_url=f"https://mapy.com/s/{slug}")
@@ -100,9 +134,10 @@ def _route(slug: str, coordinates: list[list[float]], **titles: str) -> Route:
         storage_key=f"gpx/parity-{slug}.gpx",
         normalized_geometry=line,
         simplified_geometry=line,
-        distance_m=Decimal("10000.00"),
-        ascent_m=Decimal("100.00"),
+        distance_m=Decimal(distance_m),
+        ascent_m=Decimal(ascent_m),
         elevation_profile=[],
+        loop_status=loop_status,
         technical_status=ProcessingStatus.VALID,
     )
     approve_version(version)
@@ -129,11 +164,18 @@ def catalogue() -> None:
 
 
 def _rust(base: str, query: str) -> tuple[int, Any, Message]:
+    query = _encoded(query)
     try:
         with urllib.request.urlopen(f"{base}{VIEWPORT}?{query}", timeout=10) as response:
             return response.status, json.load(response), response.headers
     except urllib.error.HTTPError as error:
         return error.code, json.load(error), error.headers
+
+
+def _encoded(query: str) -> str:
+    """Percent-encode spaces and non-ASCII text; keep existing escapes."""
+
+    return urllib.parse.quote(query, safe="=&%+")
 
 
 BRNO = "west=16.5&south=49.0&east=16.8&north=49.3"
@@ -172,12 +214,6 @@ def test_viewport_matches_django(rust_api: str, catalogue: None, query: str) -> 
         assert headers.get("Cache-Control") == django["Cache-Control"]
 
 
-def test_filtered_viewports_are_left_to_django(rust_api: str, catalogue: None) -> None:
-    status, body, _ = _rust(rust_api, f"{BRNO}&zoom=12&search=brno")
-    assert status == 501
-    assert "Django" in body["detail"]
-
-
 def test_matching_etag_answers_not_modified(rust_api: str, catalogue: None) -> None:
     url = f"{rust_api}{VIEWPORT}?{BRNO}&zoom=12"
     with urllib.request.urlopen(url, timeout=10) as response:
@@ -201,3 +237,143 @@ def test_the_compared_viewports_cover_titles_truncation_and_hidden_routes(
     _, limited, _ = _rust(rust_api, f"{BRNO}&zoom=12&limit=2")
     assert len(limited["routes"]) == 2
     assert limited["truncated"] is True
+
+
+@pytest.fixture
+def filter_catalogue(catalogue: None) -> dict[str, int]:
+    """Routes that each filter, and the merged-source paths, tell apart."""
+
+    lake = _route(
+        "lake-loop",
+        [[16.5, 49.23], [16.52, 49.25], [16.5, 49.23]],
+        display_title="Okruh kolem přehrady",
+        author="Pepa",
+        locality="Brno-venkov",
+        posted_at=datetime(2020, 6, 1, 12, tzinfo=PRAGUE),
+        distance_m="25000.00",
+        ascent_m="300.00",
+        loop_status=LoopStatus.LOOP,
+    )
+    mtb = Category.objects.create(name="MTB", slug="mtb")
+    RouteCategory.objects.create(route=lake, category=mtb)
+    RouteSource.objects.filter(route=lake).update(source_status="available")
+    # 23:30 on New Year's Eve in Prague, already the next day in UTC.
+    _route(
+        "new-year",
+        [[16.58, 49.05], [16.6, 49.08]],
+        generated_title="Hill climb Kohoutovice",
+        author="Jana",
+        posted_at=datetime(2020, 12, 31, 23, 30, tzinfo=PRAGUE),
+        distance_m="18000.50",
+        ascent_m="450.00",
+    )
+    _route(
+        "after-new-year",
+        [[16.62, 49.05], [16.64, 49.08]],
+        display_title="Silvestrovská",
+        author="Jana",
+        posted_at=datetime(2021, 1, 1, 0, 30, tzinfo=PRAGUE),
+        loop_status=LoopStatus.POINT_TO_POINT,
+    )
+    _route(
+        "karst",
+        [[16.7, 49.27], [16.72, 49.29]],
+        display_title="Na kole",
+        thread_title="Moravský kras",
+    )
+    target = _route("merge-target", [[16.66, 49.1], [16.68, 49.12]], display_title="Cíl")
+    duplicate = _route(
+        "merged-away",
+        [[14.0, 50.0], [14.1, 50.1]],
+        display_title="Duplicate",
+        author="Karel",
+        forum_title="Jizerky výlet",
+    )
+    retired = _route(
+        "retired-merge",
+        [[14.2, 50.0], [14.3, 50.1]],
+        display_title="Retired",
+        author="Inactive",
+        forum_title="Šumava",
+    )
+    RouteSourceMerge.objects.create(
+        canonical_route=target, source=duplicate.sources.get(), reason="test"
+    )
+    RouteSourceMerge.objects.create(
+        canonical_route=target, source=retired.sources.get(), reason="test", active=False
+    )
+    lake_thread = lake.sources.get().posts.get().thread_id
+    return {"thread": lake_thread}
+
+
+@pytest.mark.parametrize(
+    "filters",
+    [
+        # Search: route titles, thread title and locality, author, merged sources.
+        "search=přehrady",
+        "search=okruh kolem",
+        "search=Hill clim",
+        "search=Moravský kras",
+        "search=Brno",
+        "search=pepa",
+        "search=Jizerky",
+        "search=Šumava",
+        'search="kolem přehrady" -kras',
+        "search=Kohoutovice&limit=0",
+        "search=okruh&limit=1",
+        # Exact author, direct and actively merged.
+        "author=PEPA",
+        "author=Karel",
+        "author=Inactive",
+        # Year in Django's time zone.
+        "year=2020",
+        "year=2021",
+        "year=1990",
+        "category=mtb",
+        "category=missing",
+        "min_distance_m=20000",
+        "max_distance_m=18000.5",
+        "min_distance_m=18000.51",
+        "min_ascent_m=150&max_ascent_m=400",
+        # Aliases and the other filters apply once a viewport filter is present.
+        "min_distance=20000",
+        "search=a&min_distance=20000",
+        "author=Jana&elevation_min=400",
+        "author=Jana&loop_status=point_to_point",
+        "category=mtb&source_status=unknown",
+        "category=mtb&source_status=available",
+        "thread={thread}",
+        "thread={thread}&max_distance_m=1",
+        # Errors, in Django's order.
+        "year=1989",
+        "year=abc",
+        "search=x&max_elevation=high&thread=x",
+        "search=x&min_distance_m=%20",
+        "thread=seven",
+        "year=1989&limit=-1",
+    ],
+)
+def test_filtered_viewport_matches_django(
+    rust_api: str, filter_catalogue: dict[str, int], filters: str
+) -> None:
+    query = f"{BRNO}&zoom=12&{filters.format(**filter_catalogue)}"
+    django = Client().get(f"{VIEWPORT}?{_encoded(query)}")
+    status, body, _ = _rust(rust_api, query)
+    assert status == django.status_code
+    assert body == django.json()
+
+
+def test_the_filtered_viewports_tell_the_routes_apart(
+    rust_api: str, filter_catalogue: dict[str, int]
+) -> None:
+    def slugs(filters: str) -> list[str]:
+        _, body, _ = _rust(rust_api, f"{BRNO}&zoom=12&{filters}")
+        return sorted(route["slug"] for route in body["routes"])
+
+    assert slugs("search=Jizerky") == ["merge-target"]
+    assert slugs("author=Inactive") == []
+    assert slugs("year=2020") == ["lake-loop", "new-year"]
+    assert slugs("year=2021") == ["after-new-year"]
+    assert slugs("search=Moravský kras") == ["karst"]
+    assert slugs("min_distance_m=18000.5") == ["lake-loop", "new-year"]
+    assert slugs("min_distance_m=18000.51") == ["lake-loop"]
