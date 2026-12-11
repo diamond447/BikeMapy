@@ -65,6 +65,15 @@ def test_crawler_health_reports_freshness() -> None:
 
 
 @pytest.mark.django_db
+@override_settings(CRAWLER_ENABLED=False)
+def test_crawler_health_reports_a_switched_off_crawler_as_disabled() -> None:
+    # No checkpoint at all would read as stale; a frozen catalogue is not a fault.
+    response = Client().get("/health/crawler/")
+    assert response.status_code == 200
+    assert response.json() == {"status": "disabled", "stream": "incremental"}
+
+
+@pytest.mark.django_db
 def test_crawler_health_surfaces_missing_checkpoint() -> None:
     response = Client().get("/health/crawler/")
     assert response.status_code == 503

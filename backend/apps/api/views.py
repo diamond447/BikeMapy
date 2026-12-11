@@ -34,6 +34,8 @@ def health_crawler(request: HttpRequest) -> JsonResponse:
     """Report whether the scheduled incremental crawl has fresh progress."""
 
     del request
+    if not settings.CRAWLER_ENABLED:
+        return JsonResponse({"status": "disabled", "stream": "incremental"})
     try:
         checkpoint = CrawlCheckpoint.objects.get(stream="incremental")
     except CrawlCheckpoint.DoesNotExist:

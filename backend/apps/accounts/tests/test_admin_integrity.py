@@ -358,14 +358,20 @@ def test_admin_denylist_restore_post_uses_actor_and_reason() -> None:
 
 
 @pytest.mark.parametrize(
-    ("background_jobs", "mode", "cache"), [(True, "Full", "Redis"), (False, "Lean", "PostgreSQL")]
+    ("background_jobs", "mode", "cache", "crawler", "crawl"),
+    [
+        (True, "Full", "Redis", True, "scheduled"),
+        (False, "Lean", "PostgreSQL", False, "off (catalogue frozen)"),
+    ],
 )
 def test_admin_index_shows_the_deployment_mode(
-    background_jobs: bool, mode: str, cache: str
+    background_jobs: bool, mode: str, cache: str, crawler: bool, crawl: str
 ) -> None:
     user = owner()
     with override_settings(
-        GITHUB_OWNER_IDS=frozenset({"12345"}), BACKGROUND_JOBS_ENABLED=background_jobs
+        GITHUB_OWNER_IDS=frozenset({"12345"}),
+        BACKGROUND_JOBS_ENABLED=background_jobs,
+        CRAWLER_ENABLED=crawler,
     ):
         client = Client()
         client.force_login(user)
@@ -375,4 +381,5 @@ def test_admin_index_shows_the_deployment_mode(
     panel = response.content.decode().split('id="deployment-mode"', 1)[1].split("</div>", 1)[0]
     assert f"<td>{mode}</td>" in panel
     assert f"<td>{cache}</td>" in panel
+    assert f"<td>{crawl}</td>" in panel
     assert ("Periodic tasks last run" in panel) is not background_jobs

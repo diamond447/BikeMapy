@@ -16,6 +16,7 @@
     <tr><th scope="row">Mode</th><td>{% if deployment.lean %}Lean{% else %}Full{% endif %}</td></tr>
     <tr><th scope="row">Background tasks</th><td>{{ deployment.tasks }}</td></tr>
     <tr><th scope="row">Cache</th><td>{{ deployment.cache }}</td></tr>
+    <tr><th scope="row">Incremental crawl</th><td>{{ deployment.crawl }}</td></tr>
     {% if deployment.lean %}
     <tr>
       <th scope="row">Periodic tasks last run</th>

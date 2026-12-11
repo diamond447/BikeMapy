@@ -22,6 +22,7 @@ def deployment_mode() -> dict[str, Any]:
         "lean": lean,
         "tasks": "inline, from host cron" if lean else "Celery worker and beat",
         "cache": "PostgreSQL" if lean else "Redis",
+        "crawl": "scheduled" if settings.CRAWLER_ENABLED else "off (catalogue frozen)",
         "periodic_tasks_last_run": cache.get(PERIODIC_TASKS_LAST_RUN_KEY) if lean else None,
     }
 

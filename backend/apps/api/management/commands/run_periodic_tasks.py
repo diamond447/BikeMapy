@@ -28,9 +28,12 @@ class Command(BaseCommand):
     def handle(self, *args: Any, **options: Any) -> None:
         app.loader.import_default_modules()
         failed = []
+        crawl = options["with_crawl"] and settings.CRAWLER_ENABLED
+        if options["with_crawl"] and not crawl:
+            self.stdout.write(f"{CRAWL_TASK}: skipped (CRAWLER_ENABLED=false)")
         for entry in settings.CELERY_BEAT_SCHEDULE.values():
             name = entry["task"]
-            if name == CRAWL_TASK and not options["with_crawl"]:
+            if name == CRAWL_TASK and not crawl:
                 continue
             result = app.tasks[name].apply()
             if result.failed():
