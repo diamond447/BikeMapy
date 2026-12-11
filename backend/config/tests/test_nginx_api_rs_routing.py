@@ -61,6 +61,8 @@ def _stub(name: str) -> ThreadingHTTPServer:
                 status = 501
             if name == "api-rs" and query.get("zoom") == ["bad"]:
                 status = 400
+            if name == "api-rs" and "fail" in query:
+                status = int(query["fail"][0])
             self._answer(status)
 
         def do_POST(self) -> None:  # noqa: N802 - http.server API
@@ -199,6 +201,16 @@ def test_what_api_rs_does_not_serve_falls_back_to_django(nginx: int) -> None:
     status, body, headers = _get(nginx, VIEWPORT + "&search=brno")
     assert (status, body["from"], body["path"]) == (200, "django", "/api/v1/routes/viewport/")
     assert headers["X-BikeMapy-Upstream"] == "django"
+
+
+def test_what_api_rs_could_not_answer_falls_back_to_django(nginx: int) -> None:
+    # 503: a database error or timeout in api-rs.
+    status, body, headers = _get(nginx, "/api/v1/routes/?fail=503")
+    assert (status, body["from"]) == (200, "django")
+    assert headers["X-BikeMapy-Upstream"] == "django"
+    # A 500 is not hidden: api-rs answers 503 for everything it hands over.
+    status, body, _ = _get(nginx, "/api/v1/routes/?fail=500")
+    assert (status, body["from"]) == (500, "api-rs")
 
 
 def test_client_errors_from_api_rs_pass_through(nginx: int) -> None:

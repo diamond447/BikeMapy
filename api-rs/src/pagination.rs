@@ -3,7 +3,7 @@
 
 use axum::http::{HeaderMap, header};
 
-use crate::params::{Rejection, param};
+use crate::params::{Rejection, param, python_int};
 
 const PAGE_SIZE: usize = 20;
 const MAX_PAGE_SIZE: usize = 100;
@@ -17,31 +17,31 @@ pub struct Page {
 }
 
 /// `get_page_size`: a positive `page_size`, capped; anything else is the default.
-fn page_size(query: &[(String, String)]) -> usize {
-    param(query, "page_size")
-        .and_then(|raw| raw.trim().parse::<i64>().ok())
-        .filter(|size| *size > 0)
-        .map_or(PAGE_SIZE, |size| (size as usize).min(MAX_PAGE_SIZE))
+fn page_size(query: &[(String, String)]) -> Result<usize, Rejection> {
+    let size = match param(query, "page_size") {
+        Some(raw) => python_int(raw)?,
+        None => None,
+    };
+    Ok(size.filter(|size| *size > 0).map_or(PAGE_SIZE, |size| {
+        usize::try_from(size).map_or(MAX_PAGE_SIZE, |size| size.min(MAX_PAGE_SIZE))
+    }))
 }
 
 /// `paginate_queryset`: `page` (or `last`) over Django's `Paginator`.
 pub fn paginate(query: &[(String, String)], count: usize) -> Result<Page, Rejection> {
-    let size = page_size(query);
+    let size = page_size(query)?;
     // allow_empty_first_page: an empty list still has page 1.
     let num_pages = count.max(1).div_ceil(size);
     let raw = param(query, "page").filter(|raw| !raw.is_empty());
     let number = match raw {
         None => 1,
         Some("last") => num_pages as i64,
-        Some(raw) => raw
-            .trim()
-            .parse::<i64>()
-            .map_err(|_| Rejection::NotFound("Invalid page."))?,
+        Some(raw) => python_int(raw)?.ok_or(Rejection::NotFound("Invalid page."))?,
     };
-    if number < 1 || number as usize > num_pages {
-        return Err(Rejection::NotFound("Invalid page."));
-    }
-    let number = number as usize;
+    let number = usize::try_from(number)
+        .ok()
+        .filter(|number| (1..=num_pages).contains(number))
+        .ok_or(Rejection::NotFound("Invalid page."))?;
     let start = (number - 1) * size;
     Ok(Page {
         number,

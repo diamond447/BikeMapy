@@ -9,4 +9,3 @@ proxy_set_header X-Forwarded-Proto https;
 proxy_set_header CF-Connecting-IP $http_cf_connecting_ip;
 proxy_http_version 1.1;
 proxy_buffering off;
-proxy_read_timeout 120s;

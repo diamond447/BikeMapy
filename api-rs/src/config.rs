@@ -62,6 +62,10 @@ pub struct Config {
     pub gpx: crate::gpx::Storage,
     /// Django's `DEBUG`, which turns HSTS off.
     pub debug: bool,
+    /// Django's `ALLOWED_HOSTS`.
+    pub allowed_hosts: Vec<String>,
+    pub statement_timeout_ms: u64,
+    pub request_timeout: std::time::Duration,
 }
 
 impl Config {
@@ -103,6 +107,16 @@ impl Config {
                 internal_redirect: flag("GPX_INTERNAL_REDIRECT"),
             },
             debug: flag_or("DJANGO_DEBUG", true),
+            allowed_hosts: text("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1")
+                .split(',')
+                .filter(|host| !host.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            statement_timeout_ms: number("API_RS_STATEMENT_TIMEOUT_MS", 8000)?,
+            request_timeout: std::time::Duration::from_millis(number(
+                "API_RS_REQUEST_TIMEOUT_MS",
+                10_000,
+            )?),
         })
     }
 }
@@ -126,9 +140,11 @@ fn number<T: std::str::FromStr>(name: &str, default: T) -> Result<T, String>
 where
     T::Err: std::fmt::Display,
 {
+    // Blank counts as unset, like `env_int` in settings.py; compose passes
+    // variables the env file leaves out as blank.
     match env::var(name) {
-        Ok(raw) => raw.trim().parse().map_err(|e| format!("{name}: {e}")),
-        Err(_) => Ok(default),
+        Ok(raw) if !raw.trim().is_empty() => raw.trim().parse().map_err(|e| format!("{name}: {e}")),
+        _ => Ok(default),
     }
 }
 
@@ -153,9 +169,11 @@ pub fn parse_zoom_list(raw: &str, fallback: i32) -> Result<Vec<i32>, std::num::P
     Ok(zooms)
 }
 
-/// Translate the Python anchors `\A` and `\Z` used in Django settings.
+/// Python's `re.match`: anchored at the start, with the anchors `\A` and `\Z`
+/// Django settings use.
 pub fn python_regex(pattern: &str) -> Result<Regex, String> {
-    Regex::new(&pattern.replace(r"\A", "^").replace(r"\Z", "$"))
+    let pattern = pattern.replace(r"\A", "^").replace(r"\Z", "$");
+    Regex::new(&format!("^(?:{pattern})"))
         .map_err(|e| format!("READ_ONLY_PREVIEW_ORIGIN_REGEX: {e}"))
 }
 
@@ -176,5 +194,9 @@ mod tests {
         assert!(regex.is_match("https://abc123.bikemapy.pages.dev"));
         assert!(!regex.is_match("https://bikemapy.pages.dev.evil.example"));
         assert!(!regex.is_match("http://abc.bikemapy.pages.dev"));
+        // re.match anchors at the start even without \A.
+        let unanchored = python_regex(r"https://[a-z]+\.example\Z").unwrap();
+        assert!(unanchored.is_match("https://app.example"));
+        assert!(!unanchored.is_match("http://evil/?https://app.example"));
     }
 }

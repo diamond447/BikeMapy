@@ -2,7 +2,7 @@
 
 use sqlx::{Postgres, QueryBuilder};
 
-use crate::params::{Rejection, decimal, integer, param, stripped};
+use crate::params::{Rejection, decimal, integer, param, python_strip, stripped};
 
 /// Django's `TIME_ZONE`, in which `posted_at__year` draws a year's bounds.
 /// `SearchVector` over a route's titles, as `filter_routes` builds it (and as
@@ -46,6 +46,10 @@ pub struct Filters {
     pub(crate) bbox: Option<[f64; 4]>,
 }
 
+/// Longer searches (hundreds of OR terms cost seconds) are left to Django,
+/// which throttles them, so a few cannot hold api-rs's small pool.
+pub const MAX_SEARCH_CHARS: usize = 200;
+
 /// `filter_routes`: every filter it reads, validated in its order.
 pub fn parse(query: &[(String, String)]) -> Result<Filters, Rejection> {
     let mut filters = Filters {
@@ -53,6 +57,13 @@ pub fn parse(query: &[(String, String)]) -> Result<Filters, Rejection> {
         author: stripped(query, "author"),
         ..Filters::default()
     };
+    if filters
+        .search
+        .as_ref()
+        .is_some_and(|search| search.chars().count() > MAX_SEARCH_CHARS)
+    {
+        return Err(Rejection::NotImplemented("searches this long"));
+    }
     if let Some(year) = stripped(query, "year") {
         let year = integer(&year, "year")?;
         if !(1990..=2100).contains(&year) {
@@ -69,7 +80,7 @@ pub fn parse(query: &[(String, String)]) -> Result<Filters, Rejection> {
             decimal(raw, label)?;
             filters
                 .numeric
-                .push((column, operator, raw.trim().to_owned()));
+                .push((column, operator, python_strip(raw).to_owned()));
         }
     }
     filters.loop_status = stripped(query, "loop_status");

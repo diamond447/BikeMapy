@@ -144,12 +144,37 @@ pub async fn summaries(pool: &PgPool, ids: &[Uuid]) -> sqlx::Result<HashMap<Uuid
         .fetch_all(pool)
         .await?;
     rows.into_iter()
-        .map(|(id, json)| {
-            RawValue::from_string(json)
-                .map(|json| (id, json))
-                .map_err(|e| sqlx::Error::Decode(e.into()))
-        })
+        .map(|(id, json)| raw_json(&json).map(|json| (id, json)))
         .collect()
+}
+
+/// PostgreSQL's JSON text without the spaces it puts around `:` and `,` (and
+/// inside jsonb values), so bodies, and their ETags, are byte for byte DRF's.
+pub fn compact_json(text: &str) -> String {
+    let mut compact = String::with_capacity(text.len());
+    let (mut in_string, mut escaped) = (false, false);
+    for c in text.chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+        } else if c == '"' {
+            in_string = true;
+        } else if matches!(c, ' ' | '\t' | '\n' | '\r') {
+            continue;
+        }
+        compact.push(c);
+    }
+    compact
+}
+
+/// JSON text from PostgreSQL, compacted.
+pub fn raw_json(text: &str) -> sqlx::Result<Box<RawValue>> {
+    RawValue::from_string(compact_json(text)).map_err(|e| sqlx::Error::Decode(e.into()))
 }
 
 /// How the detail finds its route.
@@ -180,6 +205,20 @@ pub async fn detail(
         .bind(routes_base)
         .fetch_optional(pool)
         .await?;
-    row.map(|(_, json)| RawValue::from_string(json).map_err(|e| sqlx::Error::Decode(e.into())))
-        .transpose()
+    row.map(|(_, json)| raw_json(&json)).transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_is_compacted_outside_strings() {
+        let text =
+            "{\"id\" : \"a b\", \"p\" : [{\"d\": 1.5, \"e\": \"x \\\" , y\"}], \"t\" : \"\\\\\"}";
+        assert_eq!(
+            compact_json(text),
+            "{\"id\":\"a b\",\"p\":[{\"d\":1.5,\"e\":\"x \\\" , y\"}],\"t\":\"\\\\\"}"
+        );
+    }
 }

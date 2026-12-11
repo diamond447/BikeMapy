@@ -232,8 +232,10 @@ def test_compose_wrapper_adds_the_lean_override_only_when_enabled(
     assert files[0].endswith("compose.production.yml"), "overlays must follow the base file"
 
 
-@pytest.mark.parametrize("lean", [False, True])
-def test_api_rs_overlay_adds_a_locked_down_read_only_service(tmp_path: Path, lean: bool) -> None:
+@pytest.mark.parametrize(("lean", "reader"), [(False, False), (True, False), (False, True)])
+def test_api_rs_overlay_adds_a_locked_down_read_only_service(
+    tmp_path: Path, lean: bool, reader: bool
+) -> None:
     """api-rs needs only the database, publishes on loopback and runs without privileges."""
     docker = shutil.which("docker")
     if docker is None:
@@ -242,8 +244,18 @@ def test_api_rs_overlay_adds_a_locked_down_read_only_service(tmp_path: Path, lea
     root = Path(__file__).parents[3]
     env_file = tmp_path / ".env.production"
     example = (root / "deploy" / ".env.production.example").read_text()
+    if reader:
+        example = example.replace(
+            "API_RS_POSTGRES_USER=\n", "API_RS_POSTGRES_USER=bikemapy_reader\n"
+        ).replace("API_RS_POSTGRES_PASSWORD=\n", "API_RS_POSTGRES_PASSWORD=reader-password\n")
     env_file.write_text(f"BIKEMAPY_ENV_FILE={env_file}\n{example}")
-    environment = {key: value for key, value in os.environ.items() if key != "COMPOSE_PROFILES"}
+    # Compose takes these from the shell before the env file; keep the test's own out.
+    overlay = (root / "deploy" / "compose.api-rs.yml").read_text()
+    environment = {
+        key: value
+        for key, value in os.environ.items()
+        if key != "COMPOSE_PROFILES" and f" {key}:" not in overlay and f"${{{key}" not in overlay
+    }
     overlays = ["compose.lean.yml", "compose.api-rs.yml"] if lean else ["compose.api-rs.yml"]
     files = [
         arg
@@ -272,7 +284,37 @@ def test_api_rs_overlay_adds_a_locked_down_read_only_service(tmp_path: Path, lea
     assert api_rs["cap_drop"] == ["ALL"]
     assert api_rs["security_opt"] == ["no-new-privileges:true"]
     assert api_rs["depends_on"].keys() == {"db"}
-    assert api_rs["environment"]["API_RS_BIND"] == "0.0.0.0:8001"
+    env = api_rs["environment"]
+    assert env["API_RS_BIND"] == "0.0.0.0:8001"
+    # Only what api-rs reads: none of Django's secrets reach it.
+    assert "env_file" not in api_rs
+    assert not {name for name in env if "SECRET" in name or "OAUTH" in name}
+    assert "DJANGO_DATABASE_ENGINE" not in env and "CELERY_BROKER_URL" not in env
+    assert (env["POSTGRES_HOST"], env["POSTGRES_PORT"], env["POSTGRES_DB"]) == (
+        "db",
+        "5432",
+        "bikemapy",
+    )
+    if reader:
+        assert (env["POSTGRES_USER"], env["POSTGRES_PASSWORD"]) == (
+            "bikemapy_reader",
+            "reader-password",
+        )
+    else:
+        assert (env["POSTGRES_USER"], env["POSTGRES_PASSWORD"]) == (
+            "bikemapy",
+            "replace-with-a-random-password",
+        )
+    # Passed as the env file has them, so api-rs reads what Django reads.
+    assert env["DJANGO_DEBUG"] == "false"
+    assert env["DJANGO_ALLOWED_HOSTS"] == "api.example.invalid,backend"
+    assert env["USE_X_FORWARDED_HOST"] == "true"
+    assert env["GPX_INTERNAL_REDIRECT"] == "true"
+    assert env["READ_ONLY_PREVIEW_ORIGIN_REGEX"] == (
+        r"\Ahttps://([a-z0-9-]+\.)+bikemapy\.pages\.dev\Z"
+    )
+    # Left out of the env file, so left unset: api-rs then uses Django's default.
+    assert env["SPATIAL_HTTP_MAX_AGE"] is None
     [volume] = api_rs["volumes"]
     assert (volume["source"], volume["target"], volume["read_only"]) == (
         "gpx_data",

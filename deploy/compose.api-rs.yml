@@ -7,9 +7,39 @@ services:
     image: ${BIKEMAPY_API_RS_IMAGE:?Select an immutable sha image for api-rs}
     restart: unless-stopped
     init: true
-    env_file: ${BIKEMAPY_ENV_FILE:-.env.production}
+    # Only what api-rs reads, never the whole env file: it has no use for the
+    # Django secret key, OAuth or HMAC secrets. A bare name passes the value from
+    # the --env-file deploy/compose.sh gives (the shell's, if exported, as for
+    # the image variables), and leaves it unset when the file does, so api-rs
+    # falls back to the same defaults as settings.py.
     environment:
       API_RS_BIND: 0.0.0.0:8001
+      POSTGRES_HOST: ${POSTGRES_HOST-db}
+      POSTGRES_PORT:
+      POSTGRES_DB:
+      # The read-only role from deploy/create-api-rs-reader.sh when the env file
+      # names it, else the owner role Django uses.
+      POSTGRES_USER: ${API_RS_POSTGRES_USER:-${POSTGRES_USER:-bikemapy}}
+      POSTGRES_PASSWORD: ${API_RS_POSTGRES_PASSWORD:-${POSTGRES_PASSWORD:-}}
+      DJANGO_DEBUG:
+      DJANGO_ALLOWED_HOSTS:
+      DJANGO_MEDIA_ROOT:
+      USE_X_FORWARDED_HOST:
+      GPX_INTERNAL_REDIRECT:
+      CORS_ALLOWED_ORIGINS:
+      READ_ONLY_PREVIEW_ORIGIN_REGEX:
+      SPATIAL_BROWSE_ZOOMS:
+      SPATIAL_HEATMAP_ZOOMS:
+      SPATIAL_ROUTE_LINES_MIN_ZOOM:
+      SPATIAL_HARD_MAX_ROUTES_PER_QUERY:
+      SPATIAL_MAX_CANDIDATE_SCAN:
+      SPATIAL_MAX_VIEWPORT_WIDTH_DEGREES:
+      SPATIAL_MAX_VIEWPORT_HEIGHT_DEGREES:
+      SPATIAL_HTTP_MAX_AGE:
+      API_RS_DB_MAX_CONNECTIONS:
+      API_RS_STATEMENT_TIMEOUT_MS:
+      API_RS_REQUEST_TIMEOUT_MS:
+      API_RS_LOG:
     read_only: true
     volumes:
       # GPX downloads check that the payload exists (and, without

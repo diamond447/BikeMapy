@@ -10,7 +10,7 @@ use serde_json::value::RawValue;
 use sqlx::{PgPool, Postgres, QueryBuilder};
 
 use crate::filters::{self, Filters, push_envelope, push_filters};
-use crate::params::{Rejection, decimal, integer, param, validation};
+use crate::params::{Rejection, decimal, integer, param, python_strip, validation};
 use uuid::Uuid;
 
 use crate::config::Spatial;
@@ -74,7 +74,7 @@ pub fn parse(query: &[(String, String)], spatial: &Spatial) -> Result<Request, R
     let max_cells = integer(param(query, "cell_limit").unwrap_or("10000"), "cell_limit")?;
     let filters = if FILTER_NAMES
         .iter()
-        .any(|name| param(query, name).is_some_and(|value| !value.trim().is_empty()))
+        .any(|name| param(query, name).is_some_and(|value| !python_strip(value).is_empty()))
     {
         Some(filters::parse(query)?)
     } else {
