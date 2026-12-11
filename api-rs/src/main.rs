@@ -4,7 +4,12 @@
 //! writes to it. Django keeps the schema, the admin, ingestion and every write.
 
 mod config;
+mod filters;
 mod healthcheck;
+mod pagination;
+mod params;
+mod summary;
+mod threads;
 mod viewport;
 
 use std::sync::Arc;
@@ -21,11 +26,13 @@ use sqlx::postgres::PgPoolOptions;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use config::{Config, Spatial};
-use viewport::Rejection;
+use params::Rejection;
 
 struct AppState {
     pool: PgPool,
     spatial: Spatial,
+    /// Django's `USE_X_FORWARDED_HOST`, for the absolute pagination links.
+    forwarded_host: bool,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -51,11 +58,24 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         .max_connections(config.max_connections)
         // Fail a request (and readiness) quickly instead of queueing for 30 s.
         .acquire_timeout(std::time::Duration::from_secs(2))
+        // DRF renders timestamps in Django's TIME_ZONE; PostgreSQL formats them.
+        // (A startup option loses to the `TimeZone=UTC` sqlx sends.)
+        .after_connect(|connection, _| {
+            Box::pin(async move {
+                sqlx::Executor::execute(
+                    connection,
+                    format!("SET TIME ZONE '{}'", filters::TIME_ZONE).as_str(),
+                )
+                .await
+                .map(|_| ())
+            })
+        })
         .connect_lazy_with(config.database.clone());
     let cors = cors_layer(&config);
     let state = Arc::new(AppState {
         pool,
         spatial: config.spatial.clone(),
+        forwarded_host: config.forwarded_host,
     });
     let app = Router::new()
         .route(
@@ -64,6 +84,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         )
         .route("/health/ready/", get(ready))
         .route("/api/v1/routes/viewport/", get(viewport_view))
+        .route(THREADS_PATH, get(threads_view))
         .layer(cors)
         .with_state(state);
     let listener = tokio::net::TcpListener::bind(config.bind).await?;
@@ -120,33 +141,67 @@ async fn ready(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
+const THREADS_PATH: &str = "/api/v1/routes/threads/";
+
+/// The query string as Django's `QueryDict` reads it.
+fn query_pairs(raw: &str) -> Vec<(String, String)> {
+    form_urlencoded::parse(raw.as_bytes())
+        .into_owned()
+        .collect()
+}
+
+/// DRF's error responses: `{"detail": ...}` with the matching status.
+fn rejected(rejection: Rejection) -> Response {
+    let (status, detail) = match rejection {
+        Rejection::BadRequest(detail) => (StatusCode::BAD_REQUEST, detail),
+        Rejection::NotFound(detail) => (StatusCode::NOT_FOUND, detail.to_owned()),
+        Rejection::NotImplemented(what) => (
+            StatusCode::NOT_IMPLEMENTED,
+            format!("{what} are served by the Django backend"),
+        ),
+    };
+    (status, Json(json!({"detail": detail}))).into_response()
+}
+
+fn json_body(body: &impl serde::Serialize, headers: &HeaderMap, max_age: u32) -> Response {
+    match serde_json::to_vec(body) {
+        Ok(body) => cached_json(body, headers, max_age),
+        Err(error) => internal_error(&error),
+    }
+}
+
 async fn viewport_view(
     State(state): State<Arc<AppState>>,
     RawQuery(raw): RawQuery,
     headers: HeaderMap,
 ) -> Response {
-    let query: Vec<(String, String)> = form_urlencoded::parse(raw.unwrap_or_default().as_bytes())
-        .into_owned()
-        .collect();
+    let query = query_pairs(&raw.unwrap_or_default());
     let request = match viewport::parse(&query, &state.spatial) {
         Ok(request) => request,
-        Err(Rejection::BadRequest(detail)) => {
-            return (StatusCode::BAD_REQUEST, Json(json!({"detail": detail}))).into_response();
-        }
-        Err(Rejection::NotImplemented(what)) => {
-            return (
-                StatusCode::NOT_IMPLEMENTED,
-                Json(json!({"detail": format!("{what} are served by the Django backend")})),
-            )
-                .into_response();
-        }
+        Err(rejection) => return rejected(rejection),
     };
     match viewport::query(&state.pool, &state.spatial, &request).await {
-        Ok(body) => match serde_json::to_vec(&body) {
-            Ok(body) => cached_json(body, &headers, state.spatial.http_max_age),
-            Err(error) => internal_error(&error),
-        },
+        Ok(body) => json_body(&body, &headers, state.spatial.http_max_age),
         Err(error) => internal_error(&error),
+    }
+}
+
+async fn threads_view(
+    State(state): State<Arc<AppState>>,
+    RawQuery(raw): RawQuery,
+    headers: HeaderMap,
+) -> Response {
+    let raw = raw.unwrap_or_default();
+    let query = query_pairs(&raw);
+    let request = match threads::parse(&query) {
+        Ok(request) => request,
+        Err(rejection) => return rejected(rejection),
+    };
+    let base = pagination::absolute_base(&headers, THREADS_PATH, state.forwarded_host);
+    match threads::query(&state.pool, &request, &query, &raw, &base).await {
+        Ok(body) => json_body(&body, &headers, state.spatial.http_max_age),
+        Err(threads::Failure::Rejected(rejection)) => rejected(rejection),
+        Err(threads::Failure::Database(error)) => internal_error(&error),
     }
 }
 
@@ -195,7 +250,7 @@ fn cached_json(body: Vec<u8>, request_headers: &HeaderMap, max_age: u32) -> Resp
 }
 
 fn internal_error(error: &dyn std::error::Error) -> Response {
-    tracing::error!(%error, "viewport query failed");
+    tracing::error!(%error, "query failed");
     (
         StatusCode::INTERNAL_SERVER_ERROR,
         Json(json!({"detail": "A server error occurred."})),

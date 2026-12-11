@@ -57,6 +57,8 @@ pub struct Config {
     pub cors_origins: Vec<String>,
     pub cors_origin_regex: Option<Regex>,
     pub spatial: Spatial,
+    /// Django's `USE_X_FORWARDED_HOST`.
+    pub forwarded_host: bool,
 }
 
 impl Config {
@@ -91,12 +93,21 @@ impl Config {
                 Some(python_regex(&regex)?)
             },
             spatial: Spatial::from_env()?,
+            forwarded_host: flag("USE_X_FORWARDED_HOST"),
         })
     }
 }
 
 fn text(name: &str, default: &str) -> String {
     env::var(name).unwrap_or_else(|_| default.to_owned())
+}
+
+/// `env_bool` in settings.py.
+fn flag(name: &str) -> bool {
+    matches!(
+        text(name, "false").to_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
 }
 
 fn number<T: std::str::FromStr>(name: &str, default: T) -> Result<T, String>

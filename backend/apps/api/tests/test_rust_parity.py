@@ -33,6 +33,7 @@ from apps.catalogue.models import (
     ForumPost,
     ForumThread,
     LoopStatus,
+    ModerationDecision,
     ProcessingStatus,
     Route,
     RouteCategory,
@@ -111,14 +112,16 @@ def _route(
     distance_m: str = "10000.00",
     ascent_m: str = "100.00",
     loop_status: str = LoopStatus.UNKNOWN,
+    thread: ForumThread | None = None,
     **titles: str,
 ) -> Route:
     forum_author, _ = ForumAuthor.objects.get_or_create(username=author)
-    thread = ForumThread.objects.create(
-        url=f"https://bikeforum.example/thread/{slug}",
-        title=forum_title or f"Thread {slug}",
-        locality=locality,
-    )
+    if thread is None:
+        thread = ForumThread.objects.create(
+            url=f"https://bikeforum.example/thread/{slug}",
+            title=forum_title or f"Thread {slug}",
+            locality=locality,
+        )
     post = ForumPost.objects.create(
         thread=thread,
         author=forum_author,
@@ -163,13 +166,37 @@ def catalogue() -> None:
     Route.objects.filter(pk=hidden.pk).update(lifecycle="quarantined", quarantine_reason="test")
 
 
-def _rust(base: str, query: str) -> tuple[int, Any, Message]:
+def _rust(
+    base: str, query: str, path: str = VIEWPORT, headers: dict[str, str] | None = None
+) -> tuple[int, Any, Message]:
     query = _encoded(query)
+    # The Host Django's test client sends, for the absolute pagination links.
+    request = urllib.request.Request(
+        f"{base}{path}?{query}", headers={"Host": "testserver", **(headers or {})}
+    )
     try:
-        with urllib.request.urlopen(f"{base}{VIEWPORT}?{query}", timeout=10) as response:
+        with urllib.request.urlopen(request, timeout=10) as response:
             return response.status, json.load(response), response.headers
     except urllib.error.HTTPError as error:
         return error.code, json.load(error), error.headers
+
+
+def _differences(rust: Any, django: Any, path: str = "") -> list[str]:
+    """Where two JSON documents differ, for a readable failure."""
+
+    if isinstance(rust, dict) and isinstance(django, dict):
+        return [
+            difference
+            for key in sorted(rust.keys() | django.keys())
+            for difference in _differences(rust.get(key), django.get(key), f"{path}.{key}")
+        ]
+    if isinstance(rust, list) and isinstance(django, list) and len(rust) == len(django):
+        return [
+            difference
+            for index, (a, b) in enumerate(zip(rust, django, strict=True))
+            for difference in _differences(a, b, f"{path}[{index}]")
+        ]
+    return [] if rust == django else [f"{path}: rust={rust!r} django={django!r}"]
 
 
 def _encoded(query: str) -> str:
@@ -377,3 +404,124 @@ def test_the_filtered_viewports_tell_the_routes_apart(
     assert slugs("search=Moravský kras") == ["karst"]
     assert slugs("min_distance_m=18000.5") == ["lake-loop", "new-year"]
     assert slugs("min_distance_m=18000.51") == ["lake-loop"]
+
+
+THREADS = "/api/v1/routes/threads/"
+
+
+@pytest.fixture
+def thread_catalogue(filter_catalogue: dict[str, int]) -> dict[str, int]:
+    """Adds a thread with several routes, review badges and checked sources."""
+
+    lake = Route.objects.get(slug="lake-loop")
+    lake_thread = ForumThread.objects.get(pk=filter_catalogue["thread"])
+    _route(
+        "lake-second",
+        [[16.54, 49.2], [16.56, 49.22]],
+        display_title="Druhý okruh",
+        author="Pepa",
+        thread=lake_thread,
+        posted_at=datetime(2020, 6, 2, 8, tzinfo=PRAGUE),
+        distance_m="12345.60",
+    )
+    _route(
+        "lake-third",
+        [[16.4, 49.3], [16.45, 49.35]],
+        display_title="Třetí",
+        thread=lake_thread,
+        posted_at=datetime(2020, 6, 3, 8, tzinfo=PRAGUE),
+    )
+    for route, passed in ((lake, True), (Route.objects.get(slug="karst"), False)):
+        ModerationDecision.objects.create(
+            route=route,
+            action=ModerationDecision.Action.REVIEW,
+            reason="test",
+            metadata={
+                "technical_validity": True,
+                "source_context": True,
+                "content_suitability": passed,
+            },
+        )
+    RouteSource.objects.filter(route__slug="karst").update(
+        last_checked_at=datetime(2024, 3, 31, 1, 30, 15, 123456, tzinfo=PRAGUE),
+        last_successful_check_at=datetime(2024, 1, 15, 9, tzinfo=PRAGUE),
+    )
+    Category.objects.create(name="Asfalt", slug="asfalt", description="Silnice")
+    RouteCategory.objects.create(route=lake, category=Category.objects.get(slug="asfalt"))
+    return filter_catalogue
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "",
+        "page_size=3",
+        "page_size=3&page=2",
+        "page_size=3&page=last",
+        "page_size=3&page=2&search=a&z=1&a=%C5%99+x",
+        "page_size=1000",
+        "page_size=0",
+        "page_size=abc",
+        "page=",
+        "near=16.55,49.21",
+        "near=16.55,49.21&page_size=2&page=2",
+        "near=%2016.55%20,49.21",
+        "search=okruh",
+        "author=pepa",
+        "year=2020&min_distance_m=12000",
+        "thread={thread}",
+        "loop_status=loop",
+        "category=asfalt",
+        f"{BRNO}",
+        "west=16.5&south=49&east=16.6&north=49.25&page_size=1",
+        "west=1&south=1&east=1",
+        # Errors: 400 in Django's order, 404 for a page that is not there.
+        "page=99",
+        "page=0",
+        "page=1.0",
+        "near=16.55",
+        "near=a,b",
+        "near=200,0",
+        "near=16,49&year=x",
+        "year=1800&page=99",
+        "west=abc&south=1&east=2&north=3",
+        "min_elevation=x",
+    ],
+)
+def test_threads_match_django(rust_api: str, thread_catalogue: dict[str, int], query: str) -> None:
+    query = _encoded(query.format(**thread_catalogue))
+    django = Client().get(f"{THREADS}?{query}")
+    status, body, headers = _rust(rust_api, query, THREADS)
+    assert status == django.status_code
+    assert body == django.json(), _differences(body, django.json())[:5]
+    if status == 200:
+        assert headers.get("Cache-Control") == django["Cache-Control"]
+
+
+def test_thread_links_follow_the_forwarded_scheme(
+    rust_api: str, thread_catalogue: dict[str, int]
+) -> None:
+    query = "page_size=2&page=2"
+    # A Host header, as nginx sends: without one Django would add the port.
+    django = Client().get(
+        f"{THREADS}?{query}", HTTP_HOST="testserver", HTTP_X_FORWARDED_PROTO="https"
+    )
+    _, body, _ = _rust(rust_api, query, THREADS, {"X-Forwarded-Proto": "https"})
+    assert body == django.json()
+    assert body["next"].startswith("https://testserver/")
+
+
+def test_the_thread_groups_cover_multi_route_threads_and_summaries(
+    rust_api: str, thread_catalogue: dict[str, int]
+) -> None:
+    _, body, _ = _rust(rust_api, "page_size=100", THREADS)
+    groups = {group["thread"]["id"]: group for group in body["results"]}
+    lake = groups[thread_catalogue["thread"]]
+    assert lake["route_count"] == 3
+    assert lake["route"] is None
+    assert (lake["min_distance_m"], lake["max_distance_m"]) == ("10000.00", "25000.00")
+    singles = {g["route"]["slug"]: g["route"] for g in body["results"] if g["route"]}
+    assert singles["merge-target"]["sources"][1]["posts"][0]["author"] == "Karel"
+    assert singles["karst"]["reviewed"] is False
+    assert singles["karst"]["sources"][0]["last_checked_at"] == "2024-03-31T01:30:15.123456+01:00"
+    assert body["route_count"] == sum(group["route_count"] for group in body["results"])
