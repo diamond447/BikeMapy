@@ -670,9 +670,9 @@ def test_the_route_detail_covers_variants_profiles_and_links(
     ]
     assert lake["gpx_download_url"].endswith(f"/api/v1/routes/{detail_catalogue['lake-loop']}/gpx/")
     assert lake["geometry"] is None and lake["elevation_profile"] is None
-    _, profiled, _ = _rust(
-        rust_api, "include=geometry", f"/api/v1/routes/{detail_catalogue['profiled']}/"
-    )
+    with_geometry = "include=geometry"
+    profiled_path = f"/api/v1/routes/{detail_catalogue['profiled']}/"
+    _, profiled, _ = _rust(rust_api, with_geometry, profiled_path)
     assert profiled["gpx_download_url"] is None
     assert profiled["elevation_profile"][1] == {"distance_m": 1234.5, "elevation_m": 230.25}
     assert profiled["geometry"]["coordinates"][1][0] == 16.61234567890123
