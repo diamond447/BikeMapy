@@ -3,6 +3,7 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 from scripts.rehearse_launch import runtime_env
@@ -182,11 +183,17 @@ def test_launch_rehearsal_runtime_env_points_the_crawler_at_the_synthetic_forum(
 
 
 @pytest.mark.parametrize(
-    ("flag", "lean", "api_rs"),
-    [("true", True, False), ("false", False, False), (None, False, False), (None, False, True)],
+    ("flag", "lean", "api_rs", "routes"),
+    [
+        ("true", True, False, False),
+        ("false", False, False, False),
+        (None, False, False, False),
+        (None, False, True, False),
+        ("true", True, True, True),
+    ],
 )
 def test_compose_wrapper_adds_the_lean_override_only_when_enabled(
-    tmp_path: Path, flag: str | None, lean: bool, api_rs: bool
+    tmp_path: Path, flag: str | None, lean: bool, api_rs: bool, routes: bool
 ) -> None:
     root = Path(__file__).parents[3]
     fake_bin = tmp_path / "bin"
@@ -199,6 +206,7 @@ def test_compose_wrapper_adds_the_lean_override_only_when_enabled(
         "POSTGRES_DB=bikemapy\n"
         + (f"BIKEMAPY_LEAN={flag}\n" if flag else "")
         + ("BIKEMAPY_API_RS=true\n" if api_rs else "")
+        + ("BIKEMAPY_API_RS_ROUTES=true\n" if routes else "")
     )
 
     result = subprocess.run(
@@ -219,6 +227,7 @@ def test_compose_wrapper_adds_the_lean_override_only_when_enabled(
     assert any(arg.endswith("compose.production.yml") for arg in args)
     assert any(arg.endswith("compose.lean.yml") for arg in args) is lean
     assert any(arg.endswith("compose.api-rs.yml") for arg in args) is api_rs
+    assert any(arg.endswith("compose.api-rs-routes.yml") for arg in args) is routes
     files = [args[index + 1] for index, arg in enumerate(args) if arg == "-f"]
     assert files[0].endswith("compose.production.yml"), "overlays must follow the base file"
 
@@ -318,3 +327,44 @@ def test_production_compose_binds_proxy_and_bounds_worker_concurrency(
     assert port["host_ip"] == expected
     assert port["published"] == "8080"
     assert "--concurrency 2" in services["worker"]["command"][-1]
+
+
+def test_api_rs_routes_overlay_only_adds_the_nginx_routes_file(tmp_path: Path) -> None:
+    """The routes overlay mounts deploy/nginx-api-rs.conf where nginx.conf includes it."""
+    docker = shutil.which("docker")
+    if docker is None:
+        pytest.skip("Docker is required to render the production Compose model")
+
+    root = Path(__file__).parents[3]
+    env_file = tmp_path / ".env.production"
+    example = (root / "deploy" / ".env.production.example").read_text()
+    env_file.write_text(f"BIKEMAPY_ENV_FILE={env_file}\n{example}")
+
+    def proxy(*overlays: str) -> dict[str, Any]:
+        files = [
+            arg
+            for name in ["compose.production.yml", *overlays]
+            for arg in ("-f", str(root / "deploy" / name))
+        ]
+        result = subprocess.run(
+            [docker, "compose", "--project-directory", str(root), "--env-file", str(env_file)]
+            + files
+            + ["config", "--format", "json"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        return cast(dict[str, Any], json.loads(result.stdout)["services"]["proxy"])
+
+    plain, routed = proxy(), proxy("compose.api-rs-routes.yml")
+    added = [volume for volume in routed["volumes"] if volume not in plain["volumes"]]
+    assert [(volume["target"], volume["read_only"]) for volume in added] == [
+        ("/etc/nginx/bikemapy.d/api-rs.conf", True)
+    ]
+    # Relative to the same directory as the base file's nginx.conf mount.
+    [base] = [v["source"] for v in plain["volumes"] if v["target"] == "/etc/nginx/nginx.conf"]
+    assert Path(added[0]["source"]) == Path(base).with_name("nginx-api-rs.conf")
+    assert "include /etc/nginx/bikemapy.d/*.conf;" in (root / "deploy" / "nginx.conf").read_text()
+    # Nginx resolves api-rs per request, so the proxy never waits for it.
+    assert routed["depends_on"].keys() == plain["depends_on"].keys()
