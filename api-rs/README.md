@@ -18,7 +18,8 @@ nginx ───────┤                                                  
 | viewport with filters (`search`, `category`, ...) or heatmap zooms | answers 501, served by Django |
 | threads, list, detail, GPX download, categories | not yet |
 | `/health/live/`, `/health/ready/` | ported |
-| container image, Compose service | opt-in, not routed by nginx |
+| container image, Compose service | opt-in |
+| Nginx routing with Django fallback and rate limit | opt-in (`BIKEMAPY_API_RS_ROUTES`) |
 
 A request this port does not serve yet answers **501**, so nginx can pass it to
 Django (see below) and endpoints move over one at a time.
@@ -83,22 +84,23 @@ BIKEMAPY_API_RS_IMAGE=ghcr.io/diamond447/bikemapy-api-rs:sha-...@sha256:...
 
 It runs read-only, without capabilities, depends only on `db` and works in lean
 mode too. It publishes on `127.0.0.1:${API_RS_PORT:-8081}` so the host can
-compare it with Django; nginx does not route to it yet. A restore stops it with
+compare it with Django; Nginx routes to it only with `BIKEMAPY_API_RS_ROUTES=true` (below). A restore stops it with
 the other database clients.
 
-## Cutting over, one endpoint at a time
+## Routing traffic to it
 
-The plan once measurements on the server look right:
+`BIKEMAPY_API_RS_ROUTES=true` makes `deploy/compose.sh` add
+`deploy/compose.api-rs-routes.yml`, which mounts `deploy/nginx-api-rs.conf` into
+Nginx. That file sends the reads api-rs serves to it:
 
-```nginx
-location = /api/v1/routes/viewport/ {
-    proxy_pass http://api-rs:8001;
-    proxy_intercept_errors on;
-    error_page 501 = @django;     # filters and heatmap stay on Django
-}
-location @django { proxy_pass http://backend:8000; }
-```
+- `501` (not ported yet), or api-rs unreachable (`502`–`504`), falls back to
+  Django in the same request; client errors such as `400` pass through.
+- A per-client limit of 5 requests/s with a burst of 60, keyed by
+  `CF-Connecting-IP`, answers `429` with a JSON `detail` and `Retry-After`.
+  Django keeps its own throttle for everything else.
+- Nginx resolves `api-rs` per request through Docker's DNS, so it starts and
+  serves without api-rs; the proxy does not depend on it.
+- `X-BikeMapy-Upstream: api-rs` or `django` tells which side answered.
 
-Rolling back is removing that block. Before the switch the Rust side still
-needs the anonymous rate limit (DRF's `API_ANON_RATE`, or `limit_req` in
-nginx).
+Rolling back is setting `BIKEMAPY_API_RS_ROUTES=false` and running
+`./deploy/compose.sh up -d proxy`.

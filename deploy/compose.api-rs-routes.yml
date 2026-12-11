@@ -1,0 +1,8 @@
+# Routes public reads to api-rs through Nginx (deploy/nginx-api-rs.conf). Added by
+# deploy/compose.sh when deploy/.env.production sets BIKEMAPY_API_RS_ROUTES=true,
+# together with BIKEMAPY_API_RS=true. Without api-rs running, Nginx falls back to
+# Django for those routes.
+services:
+  proxy:
+    volumes:
+      - ./nginx-api-rs.conf:/etc/nginx/bikemapy.d/api-rs.conf:ro
