@@ -23,6 +23,7 @@ jobs:
       frontend: ${{ steps.areas.outputs.frontend }}
       e2e: ${{ steps.areas.outputs.e2e }}
       api_contract: ${{ steps.areas.outputs.api_contract }}
+      api_rs: ${{ steps.areas.outputs.api_rs }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -145,6 +146,61 @@ jobs:
       - name: Stop Celery worker
         if: always()
         run: kill "$(cat /tmp/celery-worker.pid)" || true
+
+  api-rs:
+    name: Rust read API (fmt, clippy, tests, Django parity)
+    needs: changes
+    if: needs.changes.outputs.api_rs == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgis/postgis:17-3.5
+        env:
+          POSTGRES_DB: bikemapy
+          POSTGRES_USER: bikemapy
+          POSTGRES_PASSWORD: bikemapy
+        ports: [5432:5432]
+        options: >-
+          --health-cmd "pg_isready -U bikemapy -d bikemapy"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      POSTGRES_HOST: localhost
+      POSTGRES_DB: bikemapy
+      POSTGRES_USER: bikemapy
+      POSTGRES_PASSWORD: bikemapy
+      DJANGO_DATABASE_ENGINE: django.contrib.gis.db.backends.postgis
+      PYTHONPATH: backend
+      BIKEMAPY_API_RS_BIN: ${{ github.workspace }}/api-rs/target/debug/bikemapy-api
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Cache Cargo registry and build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            api-rs/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('api-rs/Cargo.lock', 'api-rs/rust-toolchain.toml') }}
+      # rustup reads api-rs/rust-toolchain.toml and installs the pinned toolchain.
+      - name: Format, lint, unit tests and build
+        working-directory: api-rs
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+          cargo build --locked
+          test -x "$BIKEMAPY_API_RS_BIN"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: { python-version: '3.13' }
+      - run: sudo apt-get update && sudo apt-get install --no-install-recommends -y gdal-bin libgdal-dev libgeos-dev
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with: { version: '0.9.26', enable-cache: true }
+      - run: uv sync --locked --extra dev
+      - name: Compare api-rs with Django on PostGIS
+        run: uv run --locked --extra dev pytest -m rust_parity --no-cov -rs
 
   production-compose:
     name: Production Compose smoke

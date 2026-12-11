@@ -48,3 +48,4 @@ restore-drill-*.gpx
 review/
 **/review/
 openapi.yaml
+api-rs/target/
