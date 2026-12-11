@@ -14,8 +14,8 @@ nginx ───────┤                                                  
 
 | Endpoint | State |
 | --- | --- |
-| `GET /api/v1/routes/viewport/`, route lines without filters | ported, parity-tested |
-| viewport with filters (`search`, `category`, ...) or heatmap zooms | answers 501, served by Django |
+| `GET /api/v1/routes/viewport/`, route lines with every `filter_routes` filter | ported, parity-tested |
+| viewport heatmap zooms | answers 501, served by Django |
 | threads, list, detail, GPX download, categories | not yet |
 | `/health/live/`, `/health/ready/` | ported |
 | container image, Compose service | opt-in |
@@ -23,6 +23,13 @@ nginx ───────┤                                                  
 
 A request this port does not serve yet answers **501**, so nginx can pass it to
 Django (see below) and endpoints move over one at a time.
+
+Filters follow `filter_routes` in `backend/apps/api/views_routes.py`: the same
+SQL expressions (so the full-text and trigram indexes of migration 0005 serve
+both), the same aliases (`min_distance`, `distance_min`, ...), and the same
+error messages in the same order. `year` counts a post's calendar year in
+`Europe/Prague`, Django's `TIME_ZONE`; change `TIME_ZONE` in `viewport.rs` with
+it.
 
 ## Build and run
 
