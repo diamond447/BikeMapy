@@ -1,5 +1,5 @@
-//! `RouteSummarySerializer`: a route as the list renders it, built as JSON by
-//! PostgreSQL in one query for many routes.
+//! `RouteSummarySerializer` (a route as the lists render it) and
+//! `RouteSerializer` (the detail), built as JSON by PostgreSQL in one query.
 //!
 //! Timestamps render like DRF's `DateTimeField`: ISO 8601 in Django's
 //! `TIME_ZONE`, which the pool sets as the session time zone.
@@ -20,7 +20,51 @@ fn iso(column: &str) -> String {
     )
 }
 
-fn summary_query() -> String {
+/// The detail's own fields, after `sources`: variants and the geometry.
+/// `$2` asks for the geometry.
+const DETAIL_VARIANTS_GEOMETRY: &str = "\
+    'variants', COALESCE((\
+        SELECT json_agg(json_build_object(\
+            'id', o.id, 'slug', o.slug, \
+            'title', COALESCE(NULLIF(o.admin_title_override, ''), NULLIF(o.display_title, ''), \
+                              o.generated_title), \
+            'similarity_score', x.score::text) ORDER BY x.side, x.rel_id) \
+        FROM (\
+            SELECT DISTINCT ON (pair.other) pair.* FROM (\
+                SELECT 0 AS side, sr.id AS rel_id, sr.route_b_id AS other, \
+                       sr.similarity_score AS score \
+                FROM catalogue_similarityrelationship sr \
+                WHERE sr.route_a_id = r.id AND sr.relationship_type = 'variant' \
+                UNION ALL \
+                SELECT 1, sr.id, sr.route_a_id, sr.similarity_score \
+                FROM catalogue_similarityrelationship sr \
+                WHERE sr.route_b_id = r.id AND sr.relationship_type = 'variant'\
+            ) pair \
+            JOIN catalogue_route public_other ON public_other.id = pair.other \
+             AND public_other.lifecycle = 'published' \
+             AND public_other.current_approved_version_id IS NOT NULL \
+            ORDER BY pair.other, pair.side, pair.rel_id\
+        ) x \
+        JOIN catalogue_route o ON o.id = x.other), '[]'::json), \
+    'geometry', CASE WHEN $2 THEN ST_AsGeoJSON(v.normalized_geometry, 15, 0)::json END, ";
+
+/// After `reviewed`: the profile (`null` when empty, as `profile or None`) and
+/// the GPX link, `$3` being the absolute `/api/v1/routes/` base.
+const DETAIL_PROFILE_GPX: &str = "\
+    'elevation_profile', CASE WHEN v.elevation_profile IS NULL OR v.elevation_profile IN \
+        ('[]'::jsonb, '{}'::jsonb, 'null'::jsonb, '0'::jsonb, '\"\"'::jsonb, 'false'::jsonb) \
+        THEN NULL ELSE v.elevation_profile::json END, \
+    'gpx_download_url', CASE WHEN v.original_gpx_storage_key <> '' \
+        THEN $3 || r.id::text || '/gpx/' END, ";
+
+/// The routes `condition` selects, each as a summary or (with `detail`) the
+/// full detail.
+fn route_query(detail: bool, condition: &str) -> String {
+    let (variants_geometry, profile_gpx) = if detail {
+        (DETAIL_VARIANTS_GEOMETRY, DETAIL_PROFILE_GPX)
+    } else {
+        ("", "")
+    };
     format!(
         "SELECT r.id, json_build_object(\
             'id', r.id, \
@@ -67,6 +111,7 @@ fn summary_query() -> String {
                                       WHERE d.id = m.source_id AND d.route_id = r.id)\
                 ) linked \
                 JOIN catalogue_routesource s ON s.id = linked.source_id), '[]'::json), \
+            {variants_geometry}\
             'reviewed', COALESCE((\
                 SELECT d.metadata -> 'technical_validity' = 'true'::jsonb \
                    AND d.metadata -> 'source_context' = 'true'::jsonb \
@@ -74,12 +119,13 @@ fn summary_query() -> String {
                 FROM catalogue_moderationdecision d \
                 WHERE d.route_id = r.id AND d.action = 'review' \
                 ORDER BY d.created_at DESC, d.id DESC LIMIT 1), false), \
+            {profile_gpx}\
             'created_at', {created}, \
             'updated_at', {updated})::text \
          FROM catalogue_route r \
          JOIN catalogue_routeversion v ON v.id = r.current_approved_version_id \
          JOIN catalogue_routesource vs ON vs.id = v.source_id \
-         WHERE r.id = ANY($1)",
+         WHERE {condition}",
         checked = iso("s.last_checked_at"),
         succeeded = iso("s.last_successful_check_at"),
         posted = iso("p.posted_at"),
@@ -93,7 +139,7 @@ pub async fn summaries(pool: &PgPool, ids: &[Uuid]) -> sqlx::Result<HashMap<Uuid
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let rows: Vec<(Uuid, String)> = sqlx::query_as(&summary_query())
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(&route_query(false, "r.id = ANY($1)"))
         .bind(ids)
         .fetch_all(pool)
         .await?;
@@ -104,4 +150,36 @@ pub async fn summaries(pool: &PgPool, ids: &[Uuid]) -> sqlx::Result<HashMap<Uuid
                 .map_err(|e| sqlx::Error::Decode(e.into()))
         })
         .collect()
+}
+
+/// How the detail finds its route.
+pub enum Lookup {
+    Id(Uuid),
+    Slug(String),
+}
+
+/// `RouteDetailView`: a published route with an approved version, or `None`.
+pub async fn detail(
+    pool: &PgPool,
+    lookup: &Lookup,
+    include_geometry: bool,
+    routes_base: &str,
+) -> sqlx::Result<Option<Box<RawValue>>> {
+    const PUBLIC: &str = "r.lifecycle = 'published' AND r.current_approved_version_id IS NOT NULL";
+    let query = match lookup {
+        Lookup::Id(_) => route_query(true, &format!("{PUBLIC} AND r.id = $1")),
+        Lookup::Slug(_) => route_query(true, &format!("{PUBLIC} AND r.slug = $1")),
+    };
+    let query = sqlx::query_as::<_, (Uuid, String)>(&query);
+    let query = match lookup {
+        Lookup::Id(id) => query.bind(*id),
+        Lookup::Slug(slug) => query.bind(slug.clone()),
+    };
+    let row = query
+        .bind(include_geometry)
+        .bind(routes_base)
+        .fetch_optional(pool)
+        .await?;
+    row.map(|(_, json)| RawValue::from_string(json).map_err(|e| sqlx::Error::Decode(e.into())))
+        .transpose()
 }

@@ -5,9 +5,9 @@ Django backend. Django still owns the database schema (migrations), the admin,
 ingestion and every write; this process only reads PostgreSQL/PostGIS.
 
 ```
-             ┌─ GET /api/v1/routes/ (list, viewport, threads) ─→ api-rs (axum + sqlx) ─┐
-nginx ───────┤                                                                         ├─ PostgreSQL/PostGIS
-             └─ everything else, and 501s ─────────────────→ Django (admin, writes) ───┘
+             ┌─ GET /api/v1/routes/ (list, viewport, threads, detail) ─→ api-rs (axum + sqlx) ─┐
+nginx ───────┤                                                                                 ├─ PostgreSQL/PostGIS
+             └─ everything else, and 501s ─────────────────────────→ Django (admin, writes) ───┘
 ```
 
 ## Status
@@ -18,13 +18,16 @@ nginx ───────┤                                                  
 | viewport heatmap zooms | answers 501, served by Django |
 | `GET /api/v1/routes/threads/`, thread groups with filters, `near` and pages | ported, parity-tested |
 | `GET /api/v1/routes/`, the list with filters, search rank, `near` and pages | ported, parity-tested |
-| detail, GPX download, categories | not yet |
+| `GET /api/v1/routes/<id>/` and `/routes/by-slug/<slug>/`, the detail with `include=geometry` | ported, parity-tested |
+| GPX download, geometry, categories, API root | not yet |
 | `/health/live/`, `/health/ready/` | ported |
 | container image, Compose service | opt-in |
 | Nginx routing with Django fallback and rate limit | opt-in (`BIKEMAPY_API_RS_ROUTES`) |
 
 A request this port does not serve yet answers **501**, so nginx can pass it to
-Django (see below) and endpoints move over one at a time.
+Django (see below) and endpoints move over one at a time. So does a detail path
+Django's URL converters would not match (an uppercase UUID, a slug outside
+`[-a-zA-Z0-9_]`), so Django keeps answering those as it always has.
 
 Filters follow `filter_routes` in `backend/apps/api/views_routes.py`: the same
 SQL expressions (so the full-text and trigram indexes of migration 0005 serve

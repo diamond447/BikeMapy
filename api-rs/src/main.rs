@@ -15,7 +15,7 @@ mod viewport;
 
 use std::sync::Arc;
 
-use axum::extract::{RawQuery, State};
+use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -87,6 +87,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/v1/routes/viewport/", get(viewport_view))
         .route(LIST_PATH, get(list_view))
         .route(THREADS_PATH, get(threads_view))
+        .route("/api/v1/routes/{route_id}/", get(detail_by_id))
+        .route("/api/v1/routes/by-slug/{slug}/", get(detail_by_slug))
         .layer(cors)
         .with_state(state);
     let listener = tokio::net::TcpListener::bind(config.bind).await?;
@@ -208,6 +210,78 @@ async fn list_view(
     }
 }
 
+/// Django's `<uuid:...>` converter: lowercase, hyphenated.
+fn django_uuid(text: &str) -> Option<uuid::Uuid> {
+    let shape = text.len() == 36
+        && text.char_indices().all(|(index, c)| match index {
+            8 | 13 | 18 | 23 => c == '-',
+            _ => c.is_ascii_digit() || ('a'..='f').contains(&c),
+        });
+    shape.then(|| text.parse().ok()).flatten()
+}
+
+/// Django's `<slug:...>` converter.
+fn django_slug(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+async fn detail_by_id(
+    State(state): State<Arc<AppState>>,
+    Path(route_id): Path<String>,
+    RawQuery(raw): RawQuery,
+    headers: HeaderMap,
+) -> Response {
+    // A path Django's URL patterns would not match is left to Django.
+    match django_uuid(&route_id) {
+        Some(id) => detail(&state, summary::Lookup::Id(id), raw, &headers).await,
+        None => rejected(Rejection::NotImplemented("paths outside the URL patterns")),
+    }
+}
+
+async fn detail_by_slug(
+    State(state): State<Arc<AppState>>,
+    Path(slug): Path<String>,
+    RawQuery(raw): RawQuery,
+    headers: HeaderMap,
+) -> Response {
+    if django_slug(&slug) {
+        detail(&state, summary::Lookup::Slug(slug), raw, &headers).await
+    } else {
+        rejected(Rejection::NotImplemented("paths outside the URL patterns"))
+    }
+}
+
+/// `RouteDetailView`: no response cache, as in Django.
+async fn detail(
+    state: &AppState,
+    lookup: summary::Lookup,
+    raw: Option<String>,
+    headers: &HeaderMap,
+) -> Response {
+    let query = query_pairs(&raw.unwrap_or_default());
+    let include_geometry = query
+        .iter()
+        .filter(|(key, _)| key == "include")
+        .flat_map(|(_, value)| value.split(','))
+        .any(|item| item.trim() == "geometry");
+    let base = pagination::absolute_base(headers, LIST_PATH, state.forwarded_host);
+    match summary::detail(&state.pool, &lookup, include_geometry, &base).await {
+        Ok(Some(body)) => (
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            )],
+            body.get().to_owned(),
+        )
+            .into_response(),
+        Ok(None) => rejected(Rejection::NotFound("No Route matches the given query.")),
+        Err(error) => internal_error(&error),
+    }
+}
+
 async fn threads_view(
     State(state): State<Arc<AppState>>,
     RawQuery(raw): RawQuery,
@@ -278,4 +352,20 @@ fn internal_error(error: &dyn std::error::Error) -> Response {
         Json(json!({"detail": "A server error occurred."})),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_follow_the_django_converters() {
+        let id = "0b9f3a52-6c1e-4c3e-9a8e-2f1d4c5b6a7e";
+        assert!(django_uuid(id).is_some());
+        assert!(django_uuid(&id.to_uppercase()).is_none());
+        assert!(django_uuid("0b9f3a526c1e4c3e9a8e2f1d4c5b6a7e").is_none());
+        assert!(django_slug("okruh-kolem_prehrady-2"));
+        assert!(!django_slug("okruh.kolem"));
+        assert!(!django_slug("přehrada"));
+    }
 }

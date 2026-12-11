@@ -1,0 +1,6 @@
+# Reviewed false positives, by exact fingerprint (commit:file:rule:line).
+# A test query string ("include=geometry") beside `rust_api`; the line was
+# rewritten in the next commit, these entries cover the commit that had it,
+# before and after the stack was rebased onto main.
+afe4e9e1d0759a480d1f3777c9ea8e5c24de372e:backend/apps/api/tests/test_rust_parity.py:generic-api-key:674
+bf81bc8232ea4e48e7335e5aeefb7c656603cdb2:backend/apps/api/tests/test_rust_parity.py:generic-api-key:674

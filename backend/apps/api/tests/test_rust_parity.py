@@ -39,6 +39,7 @@ from apps.catalogue.models import (
     RouteCategory,
     RouteSource,
     RouteSourceMerge,
+    SimilarityRelationship,
 )
 from apps.catalogue.services import approve_version, record_route_version, register_source
 
@@ -113,6 +114,8 @@ def _route(
     ascent_m: str = "100.00",
     loop_status: str = LoopStatus.UNKNOWN,
     thread: ForumThread | None = None,
+    storage_key: str | None = None,
+    elevation_profile: list[dict[str, float]] | None = None,
     **titles: str,
 ) -> Route:
     forum_author, _ = ForumAuthor.objects.get_or_create(username=author)
@@ -134,12 +137,12 @@ def _route(
     version, _ = record_route_version(
         source=source,
         checksum=f"parity-{slug}",
-        storage_key=f"gpx/parity-{slug}.gpx",
+        storage_key=f"gpx/parity-{slug}.gpx" if storage_key is None else storage_key,
         normalized_geometry=line,
         simplified_geometry=line,
         distance_m=Decimal(distance_m),
         ascent_m=Decimal(ascent_m),
-        elevation_profile=[],
+        elevation_profile=elevation_profile or [],
         loop_status=loop_status,
         technical_status=ProcessingStatus.VALID,
     )
@@ -587,3 +590,101 @@ def test_the_route_list_orders_by_rank_and_nearness(
     assert slugs("search=okruh") == ["lake-second", "lake-loop"]
     assert slugs("near=14.05,50.05&page_size=1") == ["merged-away"]
     assert len(slugs("page_size=100")) == 13
+
+
+@pytest.fixture
+def detail_catalogue(thread_catalogue: dict[str, int]) -> dict[str, str]:
+    """Variants (public, hidden, duplicated both ways), a profile, no GPX."""
+
+    routes = {route.slug: route for route in Route.objects.all()}
+    variant = SimilarityRelationship.RelationshipType.VARIANT
+    for a, b, kind, score in (
+        ("lake-loop", "lake-second", variant, "0.8125"),
+        ("lake-third", "lake-loop", variant, None),
+        ("lake-second", "lake-loop", variant, "0.5000"),
+        ("lake-loop", "hidden", variant, "0.9000"),
+        ("lake-loop", "karst", SimilarityRelationship.RelationshipType.SUSPECTED_DUPLICATE, "1"),
+    ):
+        SimilarityRelationship.objects.create(
+            route_a=routes[a],
+            route_b=routes[b],
+            relationship_type=kind,
+            similarity_score=None if score is None else Decimal(score),
+        )
+    _route(
+        "profiled",
+        [[16.6, 49.2], [16.61234567890123, 49.21]],
+        display_title="S profilem",
+        storage_key="",
+        elevation_profile=[
+            {"distance_m": 0.0, "elevation_m": 210.5},
+            {"distance_m": 1234.5, "elevation_m": 230.25},
+        ],
+    )
+    return {
+        slug: str(route.pk)
+        for slug, route in {**routes, "profiled": Route.objects.get(slug="profiled")}.items()
+    }
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/v1/routes/{lake-loop}/",
+        "/api/v1/routes/{lake-loop}/?include=geometry",
+        "/api/v1/routes/{lake-second}/",
+        "/api/v1/routes/{lake-third}/?include=x,%20geometry",
+        "/api/v1/routes/{merge-target}/",
+        "/api/v1/routes/{karst}/",
+        "/api/v1/routes/{profiled}/?include=geometry",
+        "/api/v1/routes/{precise}/?include=geometry&include=other",
+        "/api/v1/routes/by-slug/lake-loop/",
+        "/api/v1/routes/by-slug/profiled/?include=geometry",
+        # 404 for a missing, hidden or unknown route.
+        "/api/v1/routes/{hidden}/",
+        "/api/v1/routes/00000000-0000-4000-8000-000000000000/",
+        "/api/v1/routes/by-slug/hidden/",
+        "/api/v1/routes/by-slug/no-such-route/",
+    ],
+)
+def test_route_detail_matches_django(
+    rust_api: str, detail_catalogue: dict[str, str], path: str
+) -> None:
+    for slug, route_id in detail_catalogue.items():
+        path = path.replace(f"{{{slug}}}", route_id)
+    django = Client().get(path, HTTP_HOST="testserver")
+    route, _, query = path.partition("?")
+    status, body, headers = _rust(rust_api, query, route)
+    assert status == django.status_code
+    assert body == django.json(), _differences(body, django.json())[:5]
+    assert headers.get("Cache-Control") == django.get("Cache-Control")
+
+
+def test_the_route_detail_covers_variants_profiles_and_links(
+    rust_api: str, detail_catalogue: dict[str, str]
+) -> None:
+    _, lake, _ = _rust(rust_api, "", f"/api/v1/routes/{detail_catalogue['lake-loop']}/")
+    assert [(v["slug"], v["similarity_score"]) for v in lake["variants"]] == [
+        ("lake-second", "0.8125"),
+        ("lake-third", None),
+    ]
+    assert lake["gpx_download_url"].endswith(f"/api/v1/routes/{detail_catalogue['lake-loop']}/gpx/")
+    assert lake["geometry"] is None and lake["elevation_profile"] is None
+    with_geometry = "include=geometry"
+    profiled_path = f"/api/v1/routes/{detail_catalogue['profiled']}/"
+    _, profiled, _ = _rust(rust_api, with_geometry, profiled_path)
+    assert profiled["gpx_download_url"] is None
+    assert profiled["elevation_profile"][1] == {"distance_m": 1234.5, "elevation_m": 230.25}
+    assert profiled["geometry"]["coordinates"][1][0] == 16.61234567890123
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/v1/routes/0B9F3A52-6C1E-4C3E-9A8E-2F1D4C5B6A7E/",
+        "/api/v1/routes/by-slug/p%C5%99ehrada/",
+    ],
+)
+def test_paths_django_would_not_match_are_left_to_it(rust_api: str, path: str) -> None:
+    status, _, _ = _rust(rust_api, "", path)
+    assert status == 501
