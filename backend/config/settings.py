@@ -368,6 +368,12 @@ CELERY_BEAT_SCHEDULE = {
     },
 }
 
+# False freezes the catalogue: no scheduled incremental crawl, and /health/crawler/
+# reports "disabled" instead of going stale. Manual crawl commands still run.
+CRAWLER_ENABLED = env_bool("CRAWLER_ENABLED", True)
+if not CRAWLER_ENABLED:
+    del CELERY_BEAT_SCHEDULE["bikeforum-incremental-daily"]
+
 CRAWLER_FRESHNESS_MAX_AGE = int(os.getenv("CRAWLER_FRESHNESS_MAX_AGE", str(36 * 3600)))
 
 REPORT_TURNSTILE_SECRET_KEY = os.getenv("REPORT_TURNSTILE_SECRET_KEY", "")

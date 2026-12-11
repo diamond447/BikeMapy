@@ -112,8 +112,11 @@ simultaneous reports can slightly exceed the report limit. There is no beat:
 install [`maintenance.cron.example`](../deploy/maintenance.cron.example), which
 runs `manage.py run_periodic_tasks` hourly and with `--with-crawl` once a day.
 Use the full topology for heavy ingestion, because a crawl then runs inside
-the cron process. Leave out the `--with-crawl` line to serve the catalogue
-without crawling; `/health/crawler/` then fails after 36 hours.
+the cron process. To serve the catalogue without crawling, set
+`CRAWLER_ENABLED=false`: the crawl leaves the beat schedule, `--with-crawl`
+skips it, and `/health/crawler/` answers `disabled` with status 200 instead of
+failing after 36 hours. Keep the hourly line, which finishes queued
+extractions and cleans up. Crawl commands an operator runs by hand still work.
 
 Switching a running host to lean mode: stop and remove `worker`, `beat` and
 `redis` first, since Compose leaves running containers of services that became
@@ -127,7 +130,7 @@ To go back, remove the flag and run `$COMPOSE up -d`.
 | --- | --- |
 | `/health/live/` | The web process answers. |
 | `/health/ready/` | PostgreSQL and the cache (Redis, or PostgreSQL in lean mode) respond. |
-| `/health/crawler/` | The incremental crawl succeeded within `CRAWLER_FRESHNESS_MAX_AGE` (36 h). |
+| `/health/crawler/` | The incremental crawl succeeded within `CRAWLER_FRESHNESS_MAX_AGE` (36 h), or `disabled` when `CRAWLER_ENABLED=false`. |
 
 Check them from outside the host and alert after two consecutive failures.
 If a service stays unhealthy, inspect `$COMPOSE ps` and `$COMPOSE logs`, then
