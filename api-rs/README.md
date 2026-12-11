@@ -116,18 +116,25 @@ BIKEMAPY_API_RS_IMAGE=ghcr.io/diamond447/bikemapy-api-rs:sha-...@sha256:...
 ```
 
 It runs read-only, without capabilities, depends only on `db`, mounts the GPX
-volume read-only and works in lean mode too. It publishes on `127.0.0.1:${API_RS_PORT:-8081}` so the host can
-compare it with Django; Nginx routes to it only with `BIKEMAPY_API_RS_ROUTES=true` (below). A restore stops it with
+volume read-only and works in lean mode too. It publishes on
+`127.0.0.1:${API_RS_PORT:-8081}` so the host can compare it with Django; Nginx
+routes to it only with `BIKEMAPY_API_RS_ROUTES=true` (below). A restore stops it with
 the other database clients.
 
 ## Routing traffic to it
 
 `BIKEMAPY_API_RS_ROUTES=true` makes `deploy/compose.sh` add
 `deploy/compose.api-rs-routes.yml`, which mounts `deploy/nginx-api-rs.conf` into
-Nginx. That file sends the reads api-rs serves to it:
+Nginx. That file sends every public read to it: the API root, the list,
+`viewport/`, `threads/`, `<id>/`, `<id>/geometry/`, `<id>/gpx/` and
+`by-slug/<slug>/` under `/api/v1/routes/`. Everything else under `/api/`
+(reports, analytics events, the schema) stays on Django.
 
-- `501` (not ported yet), or api-rs unreachable (`502`–`504`), falls back to
-  Django in the same request; client errors such as `400` pass through.
+- `501` (not served, such as heatmap zooms or a path Django's converters would
+  not match), `405` (another method), or api-rs unreachable (`502`–`504`) falls
+  back to Django in the same request; `400`, `404` and the rest pass through.
+- A GPX download's `X-Accel-Redirect` goes to the internal `/_protected_gpx/`
+  location, as Django's does.
 - A per-client limit of 5 requests/s with a burst of 60, keyed by
   `CF-Connecting-IP`, answers `429` with a JSON `detail` and `Retry-After`.
   Django keeps its own throttle for everything else.
@@ -135,5 +142,9 @@ Nginx. That file sends the reads api-rs serves to it:
   serves without api-rs; the proxy does not depend on it.
 - `X-BikeMapy-Upstream: api-rs` or `django` tells which side answered.
 
-Rolling back is setting `BIKEMAPY_API_RS_ROUTES=false` and running
-`./deploy/compose.sh up -d proxy`.
+`backend/apps/api/tests/test_rust_parity.py` also runs the production Nginx
+config in front of the real binary and a live Django, and
+`scripts/compare_read_apis.py` compares the two on the server. The switch and
+its rollback are in [`docs/deployment.md`](../docs/deployment.md#switching-reads-to-api-rs):
+in short, `BIKEMAPY_API_RS_ROUTES=true` and `./deploy/compose.sh up -d api-rs
+proxy`; back with `false` and `./deploy/compose.sh up -d proxy`.

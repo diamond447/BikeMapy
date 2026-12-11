@@ -128,14 +128,46 @@ To go back, remove the flag and run `$COMPOSE up -d`.
 
 `BIKEMAPY_API_RS=true` and an immutable `BIKEMAPY_API_RS_IMAGE` make
 `deploy/compose.sh` add `deploy/compose.api-rs.yml`: the Rust implementation of
-the public read endpoints, reading the same database. It publishes on
-`127.0.0.1:${API_RS_PORT:-8081}`. `BIKEMAPY_API_RS_ROUTES=true` adds
-`deploy/compose.api-rs-routes.yml`, which routes the reads it serves through
-Nginx with a per-client rate limit and falls back to Django on `501` or when
-api-rs is unreachable; `X-BikeMapy-Upstream` names the side that answered. See
-[`api-rs/README.md`](../api-rs/README.md). To roll back, set the routes flag to
-false and run `$COMPOSE up -d proxy`; to remove api-rs, also stop and remove
-the `api-rs` service and unset `BIKEMAPY_API_RS`.
+every public read endpoint (viewport, list, threads, detail, geometry, GPX
+downloads, API root), reading the same database and the GPX volume read-only.
+It publishes on `127.0.0.1:${API_RS_PORT:-8081}`. `BIKEMAPY_API_RS_ROUTES=true`
+adds `deploy/compose.api-rs-routes.yml`, which routes those reads through Nginx
+with a per-client rate limit and falls back to Django on `501`, `405` or when
+api-rs is unreachable; `X-BikeMapy-Upstream` names the side that answered.
+Writes, the admin, accounts and `/health/crawler/` always stay on Django. See
+[`api-rs/README.md`](../api-rs/README.md).
+
+### Switching reads to api-rs
+
+1. Run a release that contains the routes overlay, with `BIKEMAPY_API_RS=true`,
+   `BIKEMAPY_API_RS_IMAGE` pinned to the api-rs image of the same commit, and
+   `BIKEMAPY_API_RS_ROUTES=false`. Check `$COMPOSE ps api-rs` reports healthy.
+2. Compare both sides on the server, while Nginx still sends every read to
+   Django (`PUBLIC_API_HOST` is the API's name in `DJANGO_ALLOWED_HOSTS`):
+
+   ```sh
+   python3 scripts/compare_read_apis.py --django http://127.0.0.1:8080 \
+     --host "$PUBLIC_API_HOST" --rust http://127.0.0.1:8081
+   ```
+
+   It must end with `0 different` (exit code 0).
+3. Set `BIKEMAPY_API_RS_ROUTES=true` and run `$COMPOSE up -d api-rs proxy`.
+4. Check that reads now come from api-rs and GPX downloads still work:
+
+   ```sh
+   curl -sI -H "Host: $PUBLIC_API_HOST" http://127.0.0.1:8080/api/v1/routes/ \
+     | grep -i x-bikemapy-upstream          # api-rs
+   ```
+
+   and download one GPX from the site. Watch `$COMPOSE logs -f api-rs proxy`
+   for `5xx` answers for a while.
+5. Once reads have run on api-rs for a few quiet days, Django only serves the
+   admin, writes and fallbacks: lower `WEB_WORKERS` (for example to 1) and run
+   `$COMPOSE up -d backend`.
+
+To roll back, set `BIKEMAPY_API_RS_ROUTES=false` and run `$COMPOSE up -d proxy`
+(and restore `WEB_WORKERS` first if it was lowered). To remove api-rs, also stop
+and remove the `api-rs` service and unset `BIKEMAPY_API_RS`.
 
 ## Health checks
 
