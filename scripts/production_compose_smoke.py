@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import socket
@@ -16,6 +17,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 COMPOSE_FILE = ROOT / "deploy" / "compose.production.yml"
+# The api-rs routes overlay without api-rs itself: Nginx must start and fall back to Django.
+API_RS_ROUTES_FILE = ROOT / "deploy" / "compose.api-rs-routes.yml"
 PUBLIC_HOST = "compose-smoke.example.invalid"
 DIND_IMAGE = (
     "docker:29.8.0-dind@sha256:5efed980cba3fc126cf54e21a5a6ff8849d05b6e0623d6e7612f48e9cd6cd17e"
@@ -154,6 +157,21 @@ def wait_for_ready(url: str, host: str, timeout: float = 180) -> None:
             last_error = str(exc)
             time.sleep(2)
     raise RuntimeError(f"Timed out waiting for {url}: {last_error}")
+
+
+def verify_api_rs_routes_fall_back_to_django(proxy_port: int) -> None:
+    """With the routes overlay but no api-rs service, the viewport still answers from Django."""
+
+    url = (
+        f"http://127.0.0.1:{proxy_port}/api/v1/routes/viewport/"
+        "?west=14&south=49&east=15&north=50&zoom=10"
+    )
+    request = urllib.request.Request(url, headers={"Host": PUBLIC_HOST})
+    with urllib.request.urlopen(request, timeout=15) as response:
+        upstream = response.headers.get("X-BikeMapy-Upstream")
+        body = json.load(response)
+    if upstream != "django" or body.get("mode") != "routes":
+        raise RuntimeError(f"viewport fallback answered from {upstream!r}: {body!r}")
 
 
 def free_port() -> int:
@@ -456,6 +474,8 @@ def main() -> None:
             str(env_file),
             "-f",
             str(COMPOSE_FILE),
+            "-f",
+            str(API_RS_ROUTES_FILE),
         ]
         try:
             run(
@@ -485,6 +505,7 @@ def main() -> None:
             run([*compose, "up", "-d", "backend", "worker", "beat", "proxy"])
             wait_for_health(compose, "backend")
             wait_for_ready(f"http://127.0.0.1:{proxy_port}/health/ready/", PUBLIC_HOST)
+            verify_api_rs_routes_fall_back_to_django(proxy_port)
             for service in ("db", "redis", "backend", "worker", "beat", "proxy"):
                 verify_restart_after_failure(compose, service)
                 if service in {"db", "redis", "backend"}:
