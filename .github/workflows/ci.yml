@@ -172,6 +172,8 @@ jobs:
       DJANGO_DATABASE_ENGINE: django.contrib.gis.db.backends.postgis
       PYTHONPATH: backend
       BIKEMAPY_API_RS_BIN: ${{ github.workspace }}/api-rs/target/debug/bikemapy-api
+      # A parity or Nginx test that would skip fails instead (backend/conftest.py).
+      BIKEMAPY_REQUIRE_RUST_PARITY: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

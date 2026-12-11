@@ -26,6 +26,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import pytest
+from django.conf import settings as django_settings
 from django.core.files.base import ContentFile
 from django.core.files.storage import default_storage
 from django.db import connection
@@ -66,10 +67,29 @@ def _free_port() -> int:
         return int(probe.getsockname()[1])
 
 
-@contextmanager
-def _serve(**extra_env: str) -> Iterator[str]:
-    """Run the binary against the test database, with `extra_env` on top."""
+READER = ("bikemapy_parity_reader", "parity-reader-password")
 
+
+def _create_reader() -> None:
+    """The read-only role of deploy/api-rs-reader.sql, which every test runs as,
+    so a table api-rs reads without a grant fails here."""
+
+    sql = (Path(__file__).parents[4] / "deploy" / "api-rs-reader.sql").read_text()
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT set_config('api_rs.reader', %s, false), "
+            "set_config('api_rs.password', %s, false)",
+            READER,
+        )
+        cursor.execute(sql)
+
+
+@contextmanager
+def _serve(ready: str = "/health/ready/", **extra_env: str) -> Iterator[str]:
+    """Run the binary against the test database as the read-only role, with
+    `extra_env` on top."""
+
+    _create_reader()
     settings = connection.settings_dict
     port = _free_port()
     env = {
@@ -81,11 +101,13 @@ def _serve(**extra_env: str) -> Iterator[str]:
     env.update(
         API_RS_BIND=f"127.0.0.1:{port}",
         API_RS_LOG="warn",
+        # What pytest-django allows: the settings' hosts plus the test client's.
+        DJANGO_ALLOWED_HOSTS=",".join([*django_settings.ALLOWED_HOSTS]),
         POSTGRES_HOST=settings["HOST"] or "localhost",
         POSTGRES_PORT=str(settings["PORT"] or 5432),
         POSTGRES_DB=settings["NAME"],
-        POSTGRES_USER=settings["USER"],
-        POSTGRES_PASSWORD=settings["PASSWORD"],
+        POSTGRES_USER=READER[0],
+        POSTGRES_PASSWORD=READER[1],
         **extra_env,
     )
     process = subprocess.Popen([BINARY], env=env)
@@ -94,7 +116,7 @@ def _serve(**extra_env: str) -> Iterator[str]:
         deadline = time.monotonic() + 15
         while True:
             try:
-                with urllib.request.urlopen(base + "/health/ready/", timeout=2) as response:
+                with urllib.request.urlopen(base + ready, timeout=2) as response:
                     if response.status == 200:
                         break
             except OSError:
@@ -218,6 +240,39 @@ def _differences(rust: Any, django: Any, path: str = "") -> list[str]:
     return [] if rust == django else [f"{path}: rust={rust!r} django={django!r}"]
 
 
+def _assert_same(
+    rust_api: str, path: str, django: Any, *, headers: dict[str, str] | None = None
+) -> None:
+    """Status, bytes (so ETags too) and the cache headers, against a Django response."""
+
+    request = urllib.request.Request(
+        rust_api + path, headers={"Host": "testserver", **(headers or {})}
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            status, body, answer = response.status, response.read(), response.headers
+    except urllib.error.HTTPError as error:
+        status, body, answer = error.code, error.read(), error.headers
+    assert status == django.status_code
+    if body != django.content:
+        rust_json, django_json = json.loads(body), django.json()
+        assert rust_json == django_json, _differences(rust_json, django_json)[:5]
+        at = next(
+            (
+                i
+                for i, pair in enumerate(zip(body, django.content, strict=False))
+                if pair[0] != pair[1]
+            ),
+            min(len(body), len(django.content)),
+        )
+        window = slice(max(0, at - 80), at + 80)
+        raise AssertionError(
+            f"same JSON, other bytes at {at}: {body[window]!r} != {django.content[window]!r}"
+        )
+    for name in ("Content-Type", "Cache-Control", "ETag"):
+        assert (name, answer.get(name)) == (name, django.get(name))
+
+
 def _encoded(query: str) -> str:
     """Percent-encode spaces and non-ASCII text; keep existing escapes."""
 
@@ -253,11 +308,7 @@ BRNO = "west=16.5&south=49.0&east=16.8&north=49.3"
 )
 def test_viewport_matches_django(rust_api: str, catalogue: None, query: str) -> None:
     django = Client().get(f"{VIEWPORT}?{query}")
-    status, body, headers = _rust(rust_api, query)
-    assert status == django.status_code
-    assert body == django.json()
-    if status == 200:
-        assert headers.get("Cache-Control") == django["Cache-Control"]
+    _assert_same(rust_api, f"{VIEWPORT}?{_encoded(query)}", django)
 
 
 def test_matching_etag_answers_not_modified(rust_api: str, catalogue: None) -> None:
@@ -404,9 +455,7 @@ def test_filtered_viewport_matches_django(
 ) -> None:
     query = f"{BRNO}&zoom=12&{filters.format(**filter_catalogue)}"
     django = Client().get(f"{VIEWPORT}?{_encoded(query)}")
-    status, body, _ = _rust(rust_api, query)
-    assert status == django.status_code
-    assert body == django.json()
+    _assert_same(rust_api, f"{VIEWPORT}?{_encoded(query)}", django)
 
 
 def test_the_filtered_viewports_tell_the_routes_apart(
@@ -510,11 +559,7 @@ def thread_catalogue(filter_catalogue: dict[str, int]) -> dict[str, int]:
 def test_threads_match_django(rust_api: str, thread_catalogue: dict[str, int], query: str) -> None:
     query = _encoded(query.format(**thread_catalogue))
     django = Client().get(f"{THREADS}?{query}")
-    status, body, headers = _rust(rust_api, query, THREADS)
-    assert status == django.status_code
-    assert body == django.json(), _differences(body, django.json())[:5]
-    if status == 200:
-        assert headers.get("Cache-Control") == django["Cache-Control"]
+    _assert_same(rust_api, f"{THREADS}?{query}", django)
 
 
 def test_thread_links_follow_the_forwarded_scheme(
@@ -588,11 +633,7 @@ def test_route_list_matches_django(
 ) -> None:
     query = _encoded(query.format(**thread_catalogue))
     django = Client().get(f"{ROUTES}?{query}")
-    status, body, headers = _rust(rust_api, query, ROUTES)
-    assert status == django.status_code
-    assert body == django.json(), _differences(body, django.json())[:5]
-    if status == 200:
-        assert headers.get("Cache-Control") == django["Cache-Control"]
+    _assert_same(rust_api, f"{ROUTES}?{query}", django)
 
 
 def test_the_route_list_orders_by_rank_and_nearness(
@@ -669,11 +710,7 @@ def test_route_detail_matches_django(
     for slug, route_id in detail_catalogue.items():
         path = path.replace(f"{{{slug}}}", route_id)
     django = Client().get(path, HTTP_HOST="testserver")
-    route, _, query = path.partition("?")
-    status, body, headers = _rust(rust_api, query, route)
-    assert status == django.status_code
-    assert body == django.json(), _differences(body, django.json())[:5]
-    assert headers.get("Cache-Control") == django.get("Cache-Control")
+    _assert_same(rust_api, path, django)
 
 
 def test_the_route_detail_covers_variants_profiles_and_links(
@@ -748,11 +785,7 @@ def test_route_geometry_matches_django(
     rust_api: str, geometry_catalogue: dict[str, str], path: str
 ) -> None:
     path = _ids(path, geometry_catalogue)
-    django = Client().get(path)
-    status, body, headers = _rust(rust_api, "", path)
-    assert status == django.status_code
-    assert body == django.json(), _differences(body, django.json())[:5]
-    assert headers.get("Cache-Control") == django.get("Cache-Control")
+    _assert_same(rust_api, path, Client().get(path))
 
 
 def test_route_geometry_keeps_full_precision(
@@ -952,6 +985,10 @@ def test_through_nginx_each_read_comes_from_api_rs_as_django_answers_it(
         "/api/v1/routes/viewport/?zoom=x": "api-rs",
         # A path Django's converters would not match: api-rs answers 501, Django serves it.
         f"/api/v1/routes/{lake.upper()}/": "django",
+        "/api/v1/routes/?page=1_0&page_size=1": "api-rs",
+        # Forms only Python reads go to Django too.
+        "/api/v1/routes/?min_distance_m=1_000": "django",
+        "/api/v1/routes/?format=json": "django",
     }
     with (
         _serve(
@@ -974,6 +1011,14 @@ def test_through_nginx_each_read_comes_from_api_rs_as_django_answers_it(
                     assert json.loads(body) == json.loads(django_body), path
                 else:  # Django's own HTML 404 for a path no pattern matches.
                     assert body == django_body, path
+            # Another host: api-rs leaves it to Django, which refuses it.
+            request = urllib.request.Request(
+                proxy + "/api/v1/routes/", headers={"Host": "evil.example"}
+            )
+            with pytest.raises(urllib.error.HTTPError) as refused:
+                urllib.request.urlopen(request, timeout=10)
+            assert refused.value.code == 400
+            assert refused.value.headers["X-BikeMapy-Upstream"] == "django"
             status, body, headers = _raw(proxy, f"/api/v1/routes/{gpx.pk}/gpx/")
             assert (status, body) == (200, b"<gpx>payload</gpx>")
             assert headers["Content-Disposition"] == 'attachment; filename="nginx-gpx.gpx"'
@@ -982,3 +1027,199 @@ def test_through_nginx_each_read_comes_from_api_rs_as_django_answers_it(
             assert "X-Accel-Redirect" not in headers
         finally:
             subprocess.run(harness._nginx_args(nginx_dir, "-s", "stop"), check=False)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        # Python's int() and str.strip(), answered by api-rs itself.
+        f"{ROUTES}?page=1_0&page_size=1",
+        f"{ROUTES}?page_size=1_0",
+        f"{ROUTES}?page_size=99999999999999999999",
+        f"{ROUTES}?page=99999999999999999999",
+        f"{ROUTES}?page=%201%20",
+        f"{ROUTES}?year=99999999999999999999",
+        f"{ROUTES}?year=2_020",
+        f"{ROUTES}?thread=99999999999999999999",
+        f"{ROUTES}?search=%1F",
+        f"{THREADS}?search=%1C%1D",
+        f"{THREADS}?near=%1F16.55,49.21%1E",
+        f"{VIEWPORT}?{BRNO}&zoom=1_2",
+        f"{VIEWPORT}?{BRNO}&zoom=99999999999999999999",
+        f"{VIEWPORT}?{BRNO}&zoom=12&limit=99999999999999999999",
+        f"{VIEWPORT}?{BRNO}&zoom=12&author=%1F",
+        f"{VIEWPORT}?{BRNO}&zoom=12&min_distance=NaN123",
+        f"{VIEWPORT}?{BRNO}&zoom=12&min_distance=--1",
+    ],
+)
+def test_parameters_read_as_python_reads_them(
+    rust_api: str, thread_catalogue: dict[str, int], path: str
+) -> None:
+    _assert_same(rust_api, path, Client().get(path))
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        # Forms only Python reads, left to Django through nginx's 501 fallback.
+        f"{ROUTES}?page_size=%EF%BC%95",
+        f"{ROUTES}?year=%D9%A2%D9%A0%D9%A2%D9%A0",
+        f"{ROUTES}?min_distance=1_000",
+        f"{ROUTES}?min_distance=1e999999",
+        f"{THREADS}?near=1_6,49",
+        f"{VIEWPORT}?{BRNO}&zoom=%EF%BC%91%EF%BC%92",
+        f"{ROUTES}?search=" + "a" * 201,
+        # DRF's format negotiation.
+        f"{ROUTES}?format=json",
+        # Path segments Django's converters would not match.
+        "/api/v1/routes/%FF/",
+        "/api/v1/routes/by-slug/%FF/",
+        "/api/v1/routes/%FF/geometry/",
+        "/api/v1/routes/%FF/gpx/",
+        # More fields than DATA_UPLOAD_MAX_NUMBER_FIELDS.
+        f"{ROUTES}?" + "&".join(f"f{index}=1" for index in range(1001)),
+        # What PostgreSQL refuses, where Django fails: NUL, numeric overflow.
+        f"{ROUTES}?search=a%00b",
+        f"{ROUTES}?min_distance=1e-17000",
+        # A raw path nginx's location matched decoded.
+        "/api/v1/%72outes/",
+        "/api/v1/routes/x/%67eometry/",
+    ],
+)
+def test_what_only_django_reads_is_left_to_it(rust_api: str, path: str) -> None:
+    status, _, _ = _raw(rust_api, path)
+    assert status == 501
+
+
+@pytest.mark.parametrize(
+    ("headers", "answered"),
+    [
+        ({"Host": "evil.example"}, False),
+        ({"Host": "testserver:8000"}, True),
+        ({"Host": "TESTSERVER."}, True),
+        ({"Accept": "application/xml"}, False),
+        ({"Accept": "application/json; indent=4"}, False),
+        ({"Accept": ""}, False),
+        # With DEBUG (the binary's default here) browsers get the browsable API.
+        ({"Accept": "text/html,application/xhtml+xml,*/*;q=0.8"}, False),
+        ({"Accept": "*/*"}, True),
+        ({"Accept": "application/json"}, True),
+    ],
+)
+def test_hosts_and_formats_django_answers_differently_are_left_to_it(
+    rust_api: str, headers: dict[str, str], answered: bool
+) -> None:
+    request = urllib.request.Request(rust_api + ROUTES, headers={"Host": "testserver", **headers})
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            status = response.status
+    except urllib.error.HTTPError as error:
+        status = error.code
+    assert status == (200 if answered else 501)
+    if answered:
+        _assert_same(rust_api, ROUTES, Client().get(ROUTES, headers=headers), headers=headers)
+
+
+@pytest.mark.parametrize("timeout", ["API_RS_STATEMENT_TIMEOUT_MS", "API_RS_REQUEST_TIMEOUT_MS"])
+def test_database_failures_and_timeouts_answer_503_for_the_django_fallback(
+    catalogue: None, timeout: str
+) -> None:
+    # Readiness itself needs longer than 1 ms of request time.
+    with _serve(ready="/health/live/", **{timeout: "1"}) as base:
+        query = "/api/v1/routes/threads/?search=okruh"
+        status, body, _ = _raw(base, query)
+        assert status == 503
+        assert json.loads(body) == {"detail": "Service temporarily unavailable, try again later."}
+        assert _raw(base, "/health/live/")[0] == 200
+
+
+def test_health_survives_a_short_statement_timeout(catalogue: None) -> None:
+    # The readiness probe needs no query beyond SELECT 1, which ends in time.
+    with _serve(API_RS_STATEMENT_TIMEOUT_MS="1") as base:
+        assert _raw(base, "/health/ready/")[0] == 200
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "headers"),
+    [
+        # django-cors-headers answers preflights, DRF other OPTIONS (metadata).
+        (
+            "OPTIONS",
+            ROUTES,
+            {"Origin": "http://localhost:5173", "Access-Control-Request-Method": "GET"},
+        ),
+        (
+            "OPTIONS",
+            ROUTES,
+            {"Origin": "https://evil.example", "Access-Control-Request-Method": "GET"},
+        ),
+        ("OPTIONS", ROUTES, {}),
+        ("OPTIONS", "/api/v1/", {}),
+        # `api_root` is `require_GET`.
+        ("HEAD", "/api/v1/", {}),
+    ],
+)
+def test_methods_django_answers_are_left_to_it(
+    rust_api: str, method: str, path: str, headers: dict[str, str]
+) -> None:
+    request = urllib.request.Request(rust_api + path, method=method, headers=headers)
+    with pytest.raises(urllib.error.HTTPError) as error:
+        urllib.request.urlopen(request, timeout=10)
+    assert error.value.code == 405
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "http://localhost:5173",
+        "http://localhost:5173/",
+        "HTTP://localhost:5173",
+        "http://localhost:5174",
+    ],
+)
+def test_cors_origins_match_as_django_compares_them(
+    rust_api: str, catalogue: None, origin: str
+) -> None:
+    headers = {"Origin": origin}
+    django = Client().get(ROUTES, headers=headers)
+    request = urllib.request.Request(rust_api + ROUTES, headers={"Host": "testserver", **headers})
+    with urllib.request.urlopen(request, timeout=10) as response:
+        rust = response.headers
+    assert rust.get("Access-Control-Allow-Origin") == django.get("Access-Control-Allow-Origin")
+
+
+def test_only_one_weak_prefix_is_read_from_if_none_match(rust_api: str, catalogue: None) -> None:
+    etag = Client().get(ROUTES)["ETag"]
+    for candidate, status in [(f"W/{etag}", 304), (f"W/W/{etag}", 200)]:
+        django = Client().get(ROUTES, headers={"If-None-Match": candidate})
+        request = urllib.request.Request(
+            rust_api + ROUTES, headers={"Host": "testserver", "If-None-Match": candidate}
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=10) as response:
+                rust_status = response.status
+        except urllib.error.HTTPError as error:
+            rust_status = error.code
+        assert rust_status == django.status_code == status, candidate
+
+
+def test_line_separators_whole_coordinates_and_ties_match_django(catalogue: None) -> None:
+    """U+2028 in titles (DRF escapes it), whole-number coordinates (Python floats
+    in the geometry), and thread groups that tie on their update time."""
+
+    route = _route(
+        "whole",
+        [[16.0, 49.2], [16.6, 49.00001], [0.00001, 49.25]],
+        display_title="Okruh\u2028kolem\u2029Brna",
+    )
+    Route.objects.update(updated_at=datetime(2026, 1, 1, tzinfo=PRAGUE))
+    with _serve() as base:
+        for path in [
+            ROUTES,
+            f"{ROUTES}{route.id}/",
+            f"{ROUTES}{route.id}/?include=geometry",
+            f"{ROUTES}{route.id}/geometry/",
+            f"{VIEWPORT}?{BRNO}&zoom=12",
+            THREADS,
+        ]:
+            _assert_same(base, path, Client().get(path))

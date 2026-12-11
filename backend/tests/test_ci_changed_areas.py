@@ -45,6 +45,20 @@ from scripts.ci_changed_areas import all_changed, changed_paths, classify, main
             },
         ),
         (
+            # A migration or serializer change must run the api-rs parity job.
+            [
+                "backend/apps/catalogue/migrations/0042_example.py",
+                "backend/apps/api/serializers.py",
+            ],
+            {
+                "backend": True,
+                "frontend": False,
+                "e2e": False,
+                "api_contract": True,
+                "api_rs": True,
+            },
+        ),
+        (
             ["docs/architecture.md", "README.md"],
             {
                 "backend": False,

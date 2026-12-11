@@ -78,24 +78,33 @@ unset BIKEMAPY_BACKEND_IMAGE
 BACKUP_DIR="$BACKUP_DIR" BACKUP_ID="$BACKUP_ID" COMPOSE="$COMPOSE" ./deploy/backup.sh
 
 export BIKEMAPY_BACKEND_IMAGE="ghcr.io/diamond447/bikemapy-backend@sha256:<digest>"
-$COMPOSE pull backend worker beat
+# With BIKEMAPY_API_RS=true, also the api-rs image built from the same commit.
+export BIKEMAPY_API_RS_IMAGE="ghcr.io/diamond447/bikemapy-api-rs@sha256:<digest>"
+$COMPOSE pull backend worker beat api-rs
 $COMPOSE stop backend worker beat proxy
 $COMPOSE run --rm --no-deps backend python backend/manage.py migrate --noinput
-$COMPOSE up -d backend worker beat proxy
+./deploy/create-api-rs-reader.sh   # grants for tables the migration created
+$COMPOSE up -d backend worker beat api-rs proxy
 curl --fail https://api.example.invalid/health/ready/
 ```
 
-Record the digest, backup ID and migration output. Run migrations and other
-maintenance commands with `run --rm --no-deps`, never with `up`.
+Record both digests, the backup ID and the migration output. Run migrations
+and other maintenance commands with `run --rm --no-deps`, never with `up`.
+Without `BIKEMAPY_API_RS`, leave `api-rs` and the reader script out. If
+api-rs cannot read the migrated schema, it answers `503` and Nginx sends those
+reads to Django.
 
 ## Rollback
 
 Releases are expand/contract: a release that removes code keeps its tables,
 so the previous image still starts against the migrated database. For an
-application failure, select the previous digest and run
-`$COMPOSE pull backend worker beat && $COMPOSE up -d backend worker beat proxy`.
+application failure, select the previous digests (backend and api-rs, from the
+same commit) and run
+`$COMPOSE pull backend worker beat api-rs && $COMPOSE up -d backend worker beat api-rs proxy`.
 If data must be restored, use `deploy/restore.sh` (below) with the previous
-image selected. CI rehearses the image rollback on every pull request.
+image selected. CI rehearses the backend image rollback on every pull request;
+the previous api-rs image is not rehearsed, but whatever it cannot read falls
+back to Django.
 
 ## Lean mode
 
@@ -132,38 +141,77 @@ every public read endpoint (viewport, list, threads, detail, geometry, GPX
 downloads, API root), reading the same database and the GPX volume read-only.
 It publishes on `127.0.0.1:${API_RS_PORT:-8081}`. `BIKEMAPY_API_RS_ROUTES=true`
 adds `deploy/compose.api-rs-routes.yml`, which routes those reads through Nginx
-with a per-client rate limit and falls back to Django on `501`, `405` or when
-api-rs is unreachable; `X-BikeMapy-Upstream` names the side that answered.
-Writes, the admin, accounts and `/health/crawler/` always stay on Django. See
-[`api-rs/README.md`](../api-rs/README.md).
+with a per-client rate limit and falls back to Django when api-rs answers
+`501` (a request it does not answer exactly as Django would), `503` (a database
+error or a request over `API_RS_REQUEST_TIMEOUT_MS`), `405`, or does not answer
+within 12 seconds. Writes, the admin, accounts and `/health/crawler/` always
+stay on Django. See [`api-rs/README.md`](../api-rs/README.md).
+
+api-rs gets only the variables it reads (`deploy/compose.api-rs.yml`), never
+Django's secrets, and connects as a read-only role with `SELECT` on the
+catalogue tables alone (not users, sessions, reports or OAuth secrets), never
+as the owner, which the PostGIS image makes a superuser. Set
+`API_RS_POSTGRES_USER` (e.g. `bikemapy_reader`) and `API_RS_POSTGRES_PASSWORD`
+(`openssl rand -base64 32`); Compose refuses to start api-rs without them.
+`deploy/create-api-rs-reader.sh` creates the role and its grants. Grants go
+with their tables, so run it after every migration (the release above does)
+and `deploy/restore.sh` runs it after a restore; a missing grant makes api-rs
+answer `503`, which falls back to Django. The script refuses a role it did not
+create, and sends PostgreSQL a SCRAM verifier, never the password itself.
+
+Nginx limits each client (`CF-Connecting-IP`) on these routes to 2 requests/s
+with a burst of 60 (Django's anonymous throttle is 120/minute) and 8 requests
+in flight, answering `429` with `{"detail":"Request was throttled."}` and
+`Retry-After: 1`. It reads api-rs answers into its buffers (spilling to a
+temporary file up to 64 MB), so a slow client never holds api-rs, which runs
+with a 10-connection pool and a 512 MB memory limit.
+
+The Nginx access log records `upstream` (`api-rs` or `django`, from
+`X-BikeMapy-Upstream`), `upstream_status` (each upstream tried: `503 : 200`
+is a fallback) and `upstream_time`. Only a fallback logs `"upstream":"django"`
+(reads Nginx always sends to Django log an empty `upstream`), so count them
+with `$COMPOSE logs --since 1h proxy | grep -c '"upstream":"django"'`. GPX
+downloads handed to Nginx log an empty `upstream` too.
 
 ### Switching reads to api-rs
 
-1. Run a release that contains the routes overlay, with `BIKEMAPY_API_RS=true`,
-   `BIKEMAPY_API_RS_IMAGE` pinned to the api-rs image of the same commit, and
-   `BIKEMAPY_API_RS_ROUTES=false`. Check `$COMPOSE ps api-rs` reports healthy.
+Where a configuration tool writes `deploy/.env.production` (and runs the
+release), make the changes below in its inventory, not in the file, or its
+next run undoes them.
+
+1. Run a release (above) that contains the routes overlay, with
+   `BIKEMAPY_API_RS=true`, `BIKEMAPY_API_RS_IMAGE` pinned to the api-rs image of
+   the same commit, the reader credentials set and `BIKEMAPY_API_RS_ROUTES=false`.
+   Start the database and create the role before api-rs, which cannot connect
+   without it: `$COMPOSE up -d --wait db && ./deploy/create-api-rs-reader.sh`.
+   Check `$COMPOSE ps api-rs` reports healthy.
 2. Compare both sides on the server, while Nginx still sends every read to
-   Django (`PUBLIC_API_HOST` is the API's name in `DJANGO_ALLOWED_HOSTS`):
+   Django. The script reads `PUBLIC_HOST`, `PROXY_BIND` and `PROXY_PORT` from
+   the env file:
 
    ```sh
-   python3 scripts/compare_read_apis.py --django http://127.0.0.1:8080 \
-     --host "$PUBLIC_API_HOST" --rust http://127.0.0.1:8081
+   python3 scripts/compare_read_apis.py --env-file deploy/.env.production
    ```
 
-   It must end with `0 different` (exit code 0).
+   It must end with `0 different` (exit code 0). Requests api-rs leaves to
+   Django on purpose (`501`) are listed apart and do not count.
 3. Set `BIKEMAPY_API_RS_ROUTES=true` and run `$COMPOSE up -d api-rs proxy`.
 4. Check that reads now come from api-rs and GPX downloads still work:
 
    ```sh
-   curl -sI -H "Host: $PUBLIC_API_HOST" http://127.0.0.1:8080/api/v1/routes/ \
+   env=deploy/.env.production
+   setting() { sed -n "s/^$1=//p" "$env" | tail -n 1; }
+   curl -sI -H "Host: $(setting PUBLIC_HOST)" \
+     "http://$(setting PROXY_BIND):$(setting PROXY_PORT)/api/v1/routes/" \
      | grep -i x-bikemapy-upstream          # api-rs
    ```
 
    and download one GPX from the site. Watch `$COMPOSE logs -f api-rs proxy`
-   for `5xx` answers for a while.
+   for `5xx` answers and count fallbacks (above) for a while.
 5. Once reads have run on api-rs for a few quiet days, Django only serves the
-   admin, writes and fallbacks: lower `WEB_WORKERS` (for example to 1) and run
-   `$COMPOSE up -d backend`.
+   admin, writes and fallbacks: lower `WEB_WORKERS` to 2 and run
+   `$COMPOSE up -d backend`. Keep two, since fallbacks land on Django when
+   api-rs is down, and one gunicorn worker would then queue every read.
 
 To roll back, set `BIKEMAPY_API_RS_ROUTES=false` and run `$COMPOSE up -d proxy`
 (and restore `WEB_WORKERS` first if it was lowered). To remove api-rs, also stop

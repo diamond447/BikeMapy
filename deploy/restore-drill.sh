@@ -57,7 +57,7 @@ if (( ! database_ready )); then
 fi
 
 docker exec -i "$CONTAINER" pg_restore --username="$POSTGRES_USER" --clean --if-exists \
-  --no-owner --exit-on-error --dbname=bikemapy < "$db_file"
+  --no-owner --no-privileges --exit-on-error --dbname=bikemapy < "$db_file"
 route_count="$(docker exec "$CONTAINER" psql --username="$POSTGRES_USER" --dbname=bikemapy \
   --tuples-only --no-align --command="SELECT COUNT(*) FROM catalogue_route")"
 route_count="${route_count//[[:space:]]/}"

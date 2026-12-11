@@ -7,6 +7,7 @@ mod config;
 mod filters;
 mod gpx;
 mod healthcheck;
+mod hosts;
 mod list;
 mod pagination;
 mod params;
@@ -17,6 +18,7 @@ mod viewport;
 
 use std::sync::Arc;
 
+use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -39,6 +41,8 @@ struct AppState {
     gpx: gpx::Storage,
     /// Django's `DEBUG`: no HSTS.
     debug: bool,
+    request_timeout: std::time::Duration,
+    allowed_hosts: Vec<String>,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -59,21 +63,19 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
     let config = Config::from_env()?;
+    let statement_timeout_ms = config.statement_timeout_ms;
     // Connect lazily so the process starts (and reports unready) before the database.
     let pool = PgPoolOptions::new()
         .max_connections(config.max_connections)
         // Fail a request (and readiness) quickly instead of queueing for 30 s.
         .acquire_timeout(std::time::Duration::from_secs(2))
-        // DRF renders timestamps in Django's TIME_ZONE; PostgreSQL formats them.
-        // (A startup option loses to the `TimeZone=UTC` sqlx sends.)
-        .after_connect(|connection, _| {
+        .after_connect(move |connection, _| {
+            let settings = session_settings(statement_timeout_ms);
             Box::pin(async move {
-                sqlx::Executor::execute(
-                    connection,
-                    format!("SET TIME ZONE '{}'", filters::TIME_ZONE).as_str(),
-                )
-                .await
-                .map(|_| ())
+                for setting in settings {
+                    sqlx::Executor::execute(&mut *connection, setting.as_str()).await?;
+                }
+                Ok(())
             })
         })
         .connect_lazy_with(config.database.clone());
@@ -84,6 +86,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         forwarded_host: config.forwarded_host,
         gpx: config.gpx.clone(),
         debug: config.debug,
+        request_timeout: config.request_timeout,
+        allowed_hosts: config.allowed_hosts.clone(),
     });
     let app = Router::new()
         .route(
@@ -99,11 +103,23 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/v1/routes/by-slug/{slug}/", get(detail_by_slug))
         .route("/api/v1/routes/{route_id}/geometry/", get(geometry_view))
         .route("/api/v1/routes/{route_id}/gpx/", get(gpx_view))
+        // nginx matches its location on the decoded path but passes the raw
+        // one (`/api/v1/%72outes/`), which only Django resolves.
+        .fallback(|| async { outside_patterns() })
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&state),
+            request_timeout,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&state),
+            django_only,
+        ))
+        .layer(cors)
+        .layer(axum::middleware::from_fn(methods_left_to_django))
         .layer(axum::middleware::from_fn_with_state(
             Arc::clone(&state),
             security_headers,
         ))
-        .layer(cors)
         .with_state(state);
     let listener = tokio::net::TcpListener::bind(config.bind).await?;
     tracing::info!("listening on {}", config.bind);
@@ -111,6 +127,94 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         .with_graceful_shutdown(shutdown())
         .await?;
     Ok(())
+}
+
+/// OPTIONS (DRF's metadata, django-cors-headers' preflight answer) and HEAD on
+/// the API root (`require_GET`) answer 405, so nginx hands them to Django.
+async fn methods_left_to_django(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let method = request.method();
+    if method == Method::OPTIONS || (method == Method::HEAD && request.uri().path() == "/api/v1/") {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    next.run(request).await
+}
+
+/// Requests Django answers in a way api-rs does not reproduce get 501, so nginx
+/// hands them to Django: another host (`DisallowedHost`, 400), DRF's format
+/// negotiation (`?format=`, an `Accept` without JSON or with `indent`, the
+/// browsable API in DEBUG) and more query fields than
+/// `DATA_UPLOAD_MAX_NUMBER_FIELDS`.
+async fn django_only(
+    State(state): State<Arc<AppState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let headers = request.headers();
+    let query = request.uri().query().unwrap_or_default();
+    let probe = request.uri().path().starts_with("/health/");
+    let host = hosts::raw_host(headers, state.forwarded_host);
+    if !probe && !hosts::allowed(host, &state.allowed_hosts, state.debug) {
+        return rejected(Rejection::NotImplemented("requests for other hosts"));
+    }
+    let negotiated = query_pairs(query).iter().any(|(key, _)| key == "format")
+        || headers
+            .get_all(header::ACCEPT)
+            .iter()
+            .any(|accept| !json_accepted(accept.to_str().unwrap_or("?"), state.debug));
+    if !probe && negotiated {
+        return rejected(Rejection::NotImplemented("other formats"));
+    }
+    if query.split('&').count() > 1000 {
+        return rejected(Rejection::NotImplemented("this many query fields"));
+    }
+    // PostgreSQL refuses NUL in text, so Django fails on it; api-rs leaves that
+    // to Django rather than send the query.
+    if query.to_ascii_lowercase().contains("%00") {
+        return rejected(Rejection::NotImplemented("NUL characters"));
+    }
+    next.run(request).await
+}
+
+/// Whether DRF's negotiation over `JSONRenderer` answers this `Accept` with
+/// plain JSON.
+fn json_accepted(accept: &str, debug: bool) -> bool {
+    let items: Vec<&str> = accept.split(',').map(str::trim).collect();
+    let media = |item: &&str| {
+        item.split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+    };
+    let json = items.iter().any(|item| {
+        matches!(
+            media(item).as_str(),
+            "*/*" | "application/*" | "application/json"
+        )
+    });
+    let indented = items.iter().any(|item| item.contains("indent"));
+    // In DEBUG the browsable API answers browsers.
+    let html = debug && items.iter().any(|item| media(item) == "text/html");
+    json && !indented && !html
+}
+
+/// Run on every new database connection.
+fn session_settings(statement_timeout_ms: u64) -> [String; 4] {
+    [
+        // DRF renders timestamps in Django's TIME_ZONE; PostgreSQL formats them.
+        // (A startup option loses to the `TimeZone=UTC` sqlx sends.)
+        format!("SET TIME ZONE '{}'", filters::TIME_ZONE),
+        // A slow query ends here, and the request falls back to Django.
+        format!("SET statement_timeout = {statement_timeout_ms}"),
+        // sqlx prepares statements; plan each with its parameters, as Django's
+        // client-side binding does, instead of a generic plan after five runs.
+        "SET plan_cache_mode = force_custom_plan".to_owned(),
+        // This process never writes.
+        "SET default_transaction_read_only = on".to_owned(),
+    ]
 }
 
 async fn shutdown() {
@@ -131,18 +235,41 @@ async fn shutdown() {
 }
 
 /// django-cors-headers with `CORS_ALLOWED_ORIGINS` and the preview regex; the
-/// public API is read without credentials.
+/// public API is read without credentials. Preflights never get here: Django
+/// answers every OPTIONS (`methods_left_to_django`).
 fn cors_layer(config: &Config) -> CorsLayer {
-    let origins = config.cors_origins.clone();
+    let origins: Vec<(String, String)> = config
+        .cors_origins
+        .iter()
+        .filter_map(|origin| split_origin(origin))
+        .collect();
     let regex = config.cors_origin_regex.clone();
     CorsLayer::new()
-        .allow_methods([Method::GET, Method::HEAD, Method::OPTIONS])
+        .vary([header::ORIGIN])
         .allow_origin(AllowOrigin::predicate(move |origin: &HeaderValue, _| {
             origin.to_str().is_ok_and(|origin| {
-                origins.iter().any(|allowed| allowed == origin)
+                split_origin(origin).is_some_and(|split| origins.contains(&split))
                     || regex.as_ref().is_some_and(|regex| regex.is_match(origin))
             })
         }))
+}
+
+/// The scheme (lowercased) and netloc `urlsplit()` finds, which
+/// django-cors-headers compares with `CORS_ALLOWED_ORIGINS`.
+fn split_origin(origin: &str) -> Option<(String, String)> {
+    let (scheme, rest) = origin.split_once(':')?;
+    let valid = scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    if !valid {
+        return None;
+    }
+    let netloc = rest
+        .strip_prefix("//")
+        .map(|rest| rest.split(['/', '?', '#']).next().unwrap_or_default())
+        .unwrap_or_default();
+    Some((scheme.to_ascii_lowercase(), netloc.to_owned()))
 }
 
 /// What Django's `SecurityMiddleware` and `XFrameOptionsMiddleware` add, with
@@ -223,7 +350,7 @@ fn rejected(rejection: Rejection) -> Response {
 fn json_body(body: &impl serde::Serialize, headers: &HeaderMap, max_age: u32) -> Response {
     match serde_json::to_vec(body) {
         Ok(body) => cached_json(body, headers, max_age),
-        Err(error) => internal_error(&error),
+        Err(error) => unanswered(&error),
     }
 }
 
@@ -239,7 +366,7 @@ async fn viewport_view(
     };
     match viewport::query(&state.pool, &state.spatial, &request).await {
         Ok(body) => json_body(&body, &headers, state.spatial.http_max_age),
-        Err(error) => internal_error(&error),
+        Err(error) => unanswered(&error),
     }
 }
 
@@ -258,7 +385,7 @@ async fn list_view(
     match list::query(&state.pool, &request, &query, &raw, &base).await {
         Ok(body) => json_body(&body, &headers, state.spatial.http_max_age),
         Err(Failure::Rejected(rejection)) => rejected(rejection),
-        Err(Failure::Database(error)) => internal_error(&error),
+        Err(Failure::Database(error)) => unanswered(&error),
     }
 }
 
@@ -272,6 +399,11 @@ fn django_uuid(text: &str) -> Option<uuid::Uuid> {
     shape.then(|| text.parse().ok()).flatten()
 }
 
+/// A path segment; one that is not UTF-8 matches no Django pattern either.
+fn path_text(segment: Result<Path<String>, PathRejection>) -> Option<String> {
+    segment.ok().map(|Path(text)| text)
+}
+
 /// Django's `<slug:...>` converter.
 fn django_slug(text: &str) -> bool {
     !text.is_empty()
@@ -282,12 +414,12 @@ fn django_slug(text: &str) -> bool {
 
 async fn detail_by_id(
     State(state): State<Arc<AppState>>,
-    Path(route_id): Path<String>,
+    route_id: Result<Path<String>, PathRejection>,
     RawQuery(raw): RawQuery,
     headers: HeaderMap,
 ) -> Response {
     // A path Django's URL patterns would not match is left to Django.
-    match django_uuid(&route_id) {
+    match path_text(route_id).as_deref().and_then(django_uuid) {
         Some(id) => detail(&state, summary::Lookup::Id(id), raw, &headers).await,
         None => outside_patterns(),
     }
@@ -295,11 +427,11 @@ async fn detail_by_id(
 
 async fn detail_by_slug(
     State(state): State<Arc<AppState>>,
-    Path(slug): Path<String>,
+    slug: Result<Path<String>, PathRejection>,
     RawQuery(raw): RawQuery,
     headers: HeaderMap,
 ) -> Response {
-    if django_slug(&slug) {
+    if let Some(slug) = path_text(slug).filter(|slug| django_slug(slug)) {
         detail(&state, summary::Lookup::Slug(slug), raw, &headers).await
     } else {
         outside_patterns()
@@ -318,12 +450,12 @@ async fn detail(
         .iter()
         .filter(|(key, _)| key == "include")
         .flat_map(|(_, value)| value.split(','))
-        .any(|item| item.trim() == "geometry");
+        .any(|item| params::python_strip(item) == "geometry");
     let base = pagination::absolute_base(headers, LIST_PATH, state.forwarded_host);
     match summary::detail(&state.pool, &lookup, include_geometry, &base).await {
         Ok(Some(body)) => plain_json(&body),
         Ok(None) => rejected(Rejection::NotFound("No Route matches the given query.")),
-        Err(error) => internal_error(&error),
+        Err(error) => unanswered(&error),
     }
 }
 
@@ -350,34 +482,64 @@ fn plain_json(body: &serde_json::value::RawValue) -> Response {
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
         )],
-        body.get().to_owned(),
+        escape_line_separators(body.get().as_bytes().to_vec()),
     )
         .into_response()
+}
+
+/// DRF's `JSONRenderer` writes U+2028 and U+2029 as escapes; PostgreSQL and
+/// serde_json write them raw. In valid JSON they only occur inside strings.
+fn escape_line_separators(body: Vec<u8>) -> Vec<u8> {
+    if !body.windows(2).any(|pair| pair == [0xE2, 0x80]) {
+        return body;
+    }
+    let mut escaped = Vec::with_capacity(body.len() + 16);
+    let mut i = 0;
+    while i < body.len() {
+        match body.get(i..i + 3) {
+            Some([0xE2, 0x80, 0xA8]) => {
+                escaped.extend_from_slice(b"\\u2028");
+                i += 3;
+            }
+            Some([0xE2, 0x80, 0xA9]) => {
+                escaped.extend_from_slice(b"\\u2029");
+                i += 3;
+            }
+            _ => {
+                escaped.push(body[i]);
+                i += 1;
+            }
+        }
+    }
+    escaped
 }
 
 /// `SelectedRouteView`.
 async fn geometry_view(
     State(state): State<Arc<AppState>>,
-    Path(route_id): Path<String>,
+    route_id: Result<Path<String>, PathRejection>,
 ) -> Response {
-    let Some(id) = django_uuid(&route_id) else {
+    let Some(id) = path_text(route_id).as_deref().and_then(django_uuid) else {
         return outside_patterns();
     };
     match selected::route(&state.pool, id).await {
         Ok(selected::Selected::Found(body)) => plain_json(&body),
         Ok(selected::Selected::Missing(detail)) => rejected(Rejection::NotFound(detail)),
-        Err(error) => internal_error(&error),
+        Err(error) => unanswered(&error),
     }
 }
 
 /// `RouteGpxDownloadView`.
-async fn gpx_view(State(state): State<Arc<AppState>>, Path(route_id): Path<String>) -> Response {
-    let Some(id) = django_uuid(&route_id) else {
+async fn gpx_view(
+    State(state): State<Arc<AppState>>,
+    route_id: Result<Path<String>, PathRejection>,
+) -> Response {
+    let Some(id) = path_text(route_id).as_deref().and_then(django_uuid) else {
         return outside_patterns();
     };
     let download = match gpx::download(&state.pool, &state.gpx, id).await {
         Ok(download) => download,
-        Err(error) => return internal_error(&error),
+        Err(error) => return unanswered(&error),
     };
     let (disposition, mut response) = match download {
         gpx::Download::NoRoute => {
@@ -394,7 +556,7 @@ async fn gpx_view(State(state): State<Arc<AppState>>, Path(route_id): Path<Strin
             let headers = response.headers_mut();
             match HeaderValue::from_str(&location) {
                 Ok(location) => headers.insert("x-accel-redirect", location),
-                Err(error) => return internal_error(&error),
+                Err(error) => return unanswered(&error),
             };
             headers.insert(
                 header::X_CONTENT_TYPE_OPTIONS,
@@ -411,7 +573,7 @@ async fn gpx_view(State(state): State<Arc<AppState>>, Path(route_id): Path<Strin
     );
     match HeaderValue::from_str(&disposition) {
         Ok(disposition) => headers.insert(header::CONTENT_DISPOSITION, disposition),
-        Err(error) => return internal_error(&error),
+        Err(error) => return unanswered(&error),
     };
     response
 }
@@ -431,13 +593,14 @@ async fn threads_view(
     match threads::query(&state.pool, &request, &query, &raw, &base).await {
         Ok(body) => json_body(&body, &headers, state.spatial.http_max_age),
         Err(Failure::Rejected(rejection)) => rejected(rejection),
-        Err(Failure::Database(error)) => internal_error(&error),
+        Err(Failure::Database(error)) => unanswered(&error),
     }
 }
 
 /// The headers of `cached_public_json`: a public max-age and an ETag that
 /// answers a matching `If-None-Match` with 304.
 fn cached_json(body: Vec<u8>, request_headers: &HeaderMap, max_age: u32) -> Response {
+    let body = escape_line_separators(body);
     let digest = Sha256::digest(&body);
     let hex: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
     let etag = format!("\"{hex}\"");
@@ -446,9 +609,11 @@ fn cached_json(body: Vec<u8>, request_headers: &HeaderMap, max_age: u32) -> Resp
         .get(header::IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| {
-            value
-                .split(',')
-                .any(|candidate| candidate.trim().trim_start_matches("W/") == etag)
+            value.split(',').any(|candidate| {
+                // Django's `removeprefix("W/")`: one prefix, not every one.
+                let candidate = candidate.trim();
+                candidate.strip_prefix("W/").unwrap_or(candidate) == etag
+            })
         });
     let status = if not_modified {
         StatusCode::NOT_MODIFIED
@@ -479,13 +644,36 @@ fn cached_json(body: Vec<u8>, request_headers: &HeaderMap, max_age: u32) -> Resp
     response
 }
 
-fn internal_error(error: &dyn std::error::Error) -> Response {
-    tracing::error!(%error, "query failed");
+/// What api-rs could not answer (a database error, a full pool, a statement
+/// timeout, a schema it does not know): 503, so nginx asks Django instead.
+fn unanswered(error: &dyn std::error::Error) -> Response {
+    tracing::error!(%error, "request left to Django");
+    service_unavailable()
+}
+
+fn service_unavailable() -> Response {
     (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        Json(json!({"detail": "A server error occurred."})),
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({"detail": "Service temporarily unavailable, try again later."})),
     )
         .into_response()
+}
+
+/// A request still running after `API_RS_REQUEST_TIMEOUT_MS` answers 503 (and
+/// nginx asks Django); dropping it also drops its database query.
+async fn request_timeout(
+    State(state): State<Arc<AppState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let path = request.uri().path().to_owned();
+    match tokio::time::timeout(state.request_timeout, next.run(request)).await {
+        Ok(response) => response,
+        Err(_) => {
+            tracing::error!(path, "request timed out, left to Django");
+            service_unavailable()
+        }
+    }
 }
 
 #[cfg(test)]

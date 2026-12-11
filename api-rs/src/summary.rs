@@ -144,12 +144,158 @@ pub async fn summaries(pool: &PgPool, ids: &[Uuid]) -> sqlx::Result<HashMap<Uuid
         .fetch_all(pool)
         .await?;
     rows.into_iter()
-        .map(|(id, json)| {
-            RawValue::from_string(json)
-                .map(|json| (id, json))
-                .map_err(|e| sqlx::Error::Decode(e.into()))
-        })
+        .map(|(id, json)| raw_json(&json).map(|json| (id, json)))
         .collect()
+}
+
+/// PostgreSQL's JSON text without the spaces it puts around `:` and `,` (and
+/// inside jsonb values), so bodies, and their ETags, are byte for byte DRF's.
+pub fn compact_json(text: &str) -> String {
+    let mut compact = String::with_capacity(text.len());
+    let (mut in_string, mut escaped) = (false, false);
+    for c in text.chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+        } else if c == '"' {
+            in_string = true;
+        } else if matches!(c, ' ' | '\t' | '\n' | '\r') {
+            continue;
+        }
+        compact.push(c);
+    }
+    compact
+}
+
+/// JSON text from PostgreSQL, compacted.
+pub fn raw_json(text: &str) -> sqlx::Result<Box<RawValue>> {
+    RawValue::from_string(compact_json(text)).map_err(|e| sqlx::Error::Decode(e.into()))
+}
+
+/// JSON text with a GeoJSON geometry from PostgreSQL, compacted and with its
+/// coordinates written as Django writes them: GeoDjango's `geojson` goes
+/// through `json.loads`, so DRF renders every coordinate as a Python float.
+pub fn raw_geojson(text: &str) -> sqlx::Result<Box<RawValue>> {
+    RawValue::from_string(python_floats(&compact_json(text), false))
+        .map_err(|e| sqlx::Error::Decode(e.into()))
+}
+
+/// Rewrites the numbers inside every `"coordinates"` array of compact JSON
+/// with [`python_repr`], or only those with a fraction or exponent when
+/// `keep_integers` (what `json.loads` reads as `int`); strings and other
+/// numbers stay as they are.
+pub fn python_floats(text: &str, keep_integers: bool) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len() + text.len() / 8);
+    let (mut i, mut depth, mut pending) = (0, 0usize, false);
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'\\' => i += 2,
+                    b'"' => break,
+                    _ => i += 1,
+                }
+            }
+            let end = (i + 1).min(bytes.len());
+            out.push_str(&text[start..end]);
+            pending = depth == 0 && &text[start..end] == "\"coordinates\"";
+            i = end;
+            continue;
+        }
+        if pending && b == b':' {
+            out.push(':');
+            i += 1;
+            continue;
+        }
+        if pending && b == b'[' {
+            depth = 1;
+            pending = false;
+            out.push('[');
+            i += 1;
+            continue;
+        }
+        pending = false;
+        if depth > 0 {
+            match b {
+                b'[' => depth += 1,
+                b']' => depth -= 1,
+                b'-' | b'0'..=b'9' => {
+                    let start = i;
+                    while i < bytes.len()
+                        && matches!(bytes[i], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
+                    {
+                        i += 1;
+                    }
+                    let token = &text[start..i];
+                    if keep_integers && !token.contains(['.', 'e', 'E']) {
+                        out.push_str(token);
+                        continue;
+                    }
+                    match token.parse::<f64>() {
+                        Ok(number) if number.is_finite() => out.push_str(&python_repr(number)),
+                        _ => out.push_str(token),
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(char::from(b));
+        i += 1;
+    }
+    out
+}
+
+/// Python's `repr(float)`: the shortest round-trip digits, fixed notation for
+/// exponents from -4 to 15 (always with a fraction), scientific otherwise.
+pub fn python_repr(number: f64) -> String {
+    if number == 0.0 {
+        return if number.is_sign_negative() {
+            "-0.0"
+        } else {
+            "0.0"
+        }
+        .to_owned();
+    }
+    let scientific = format!("{:e}", number.abs());
+    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let sign = if number < 0.0 { "-" } else { "" };
+    if (-4..16).contains(&exponent) {
+        if exponent >= 0 {
+            let point = usize::try_from(exponent).unwrap_or(0) + 1;
+            if digits.len() <= point {
+                format!("{sign}{digits}{}.0", "0".repeat(point - digits.len()))
+            } else {
+                format!("{sign}{}.{}", &digits[..point], &digits[point..])
+            }
+        } else {
+            let zeros = usize::try_from(-exponent - 1).unwrap_or(0);
+            format!("{sign}0.{}{digits}", "0".repeat(zeros))
+        }
+    } else {
+        let fraction = if digits.len() > 1 {
+            format!(".{}", &digits[1..])
+        } else {
+            String::new()
+        };
+        let exponent_sign = if exponent < 0 { '-' } else { '+' };
+        format!(
+            "{sign}{}{fraction}e{exponent_sign}{:02}",
+            &digits[..1],
+            exponent.abs()
+        )
+    }
 }
 
 /// How the detail finds its route.
@@ -180,6 +326,59 @@ pub async fn detail(
         .bind(routes_base)
         .fetch_optional(pool)
         .await?;
-    row.map(|(_, json)| RawValue::from_string(json).map_err(|e| sqlx::Error::Decode(e.into())))
-        .transpose()
+    row.map(|(_, json)| {
+        if include_geometry {
+            raw_geojson(&json)
+        } else {
+            raw_json(&json)
+        }
+    })
+    .transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn floats_render_as_python_repr() {
+        for (number, text) in [
+            (16.0, "16.0"),
+            (50.057985, "50.057985"),
+            (-0.5, "-0.5"),
+            (1e-5, "1e-05"),
+            (0.0001, "0.0001"),
+            (1.5e-7, "1.5e-07"),
+            (1e16, "1e+16"),
+            (123_456_789_012_345.0, "123456789012345.0"),
+            (1.234_567_890_123_456_8e17, "1.2345678901234568e+17"),
+            (-0.0, "-0.0"),
+            (0.1 + 0.2, "0.30000000000000004"),
+        ] {
+            assert_eq!(python_repr(number), text, "{number}");
+        }
+    }
+
+    #[test]
+    fn only_coordinates_are_rewritten() {
+        let text = r#"{"t":"a\"coordinates\":[1]","n":5,"geometry":{"type":"LineString","coordinates":[[16,50.5],[0.00001,-3]]},"coordinates":null}"#;
+        assert_eq!(
+            python_floats(text, false),
+            r#"{"t":"a\"coordinates\":[1]","n":5,"geometry":{"type":"LineString","coordinates":[[16.0,50.5],[1e-05,-3.0]]},"coordinates":null}"#
+        );
+        assert_eq!(
+            python_floats(r#"{"coordinates":[[16,0.00001]]}"#, true),
+            r#"{"coordinates":[[16,1e-05]]}"#
+        );
+    }
+
+    #[test]
+    fn json_is_compacted_outside_strings() {
+        let text =
+            "{\"id\" : \"a b\", \"p\" : [{\"d\": 1.5, \"e\": \"x \\\" , y\"}], \"t\" : \"\\\\\"}";
+        assert_eq!(
+            compact_json(text),
+            "{\"id\":\"a b\",\"p\":[{\"d\":1.5,\"e\":\"x \\\" , y\"}],\"t\":\"\\\\\"}"
+        );
+    }
 }

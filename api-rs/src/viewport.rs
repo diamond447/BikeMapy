@@ -10,7 +10,7 @@ use serde_json::value::RawValue;
 use sqlx::{PgPool, Postgres, QueryBuilder};
 
 use crate::filters::{self, Filters, push_envelope, push_filters};
-use crate::params::{Rejection, decimal, integer, param, validation};
+use crate::params::{Rejection, decimal, integer, param, python_strip, validation};
 use uuid::Uuid;
 
 use crate::config::Spatial;
@@ -74,7 +74,7 @@ pub fn parse(query: &[(String, String)], spatial: &Spatial) -> Result<Request, R
     let max_cells = integer(param(query, "cell_limit").unwrap_or("10000"), "cell_limit")?;
     let filters = if FILTER_NAMES
         .iter()
-        .any(|name| param(query, name).is_some_and(|value| !value.trim().is_empty()))
+        .any(|name| param(query, name).is_some_and(|value| !python_strip(value).is_empty()))
     {
         Some(filters::parse(query)?)
     } else {
@@ -204,8 +204,10 @@ pub async fn query(pool: &PgPool, spatial: &Spatial, request: &Request) -> sqlx:
     let max_routes = request.max_routes as usize;
     let mut routes = Vec::with_capacity(candidates.min(max_routes));
     for (id, slug, title, geometry) in rows.into_iter().take(candidates.min(max_routes)) {
-        let geometry =
-            RawValue::from_string(geometry).map_err(|e| sqlx::Error::Decode(e.into()))?;
+        // Django parses this PostGIS text with `json.loads`: whole numbers stay
+        // integers, the rest become Python floats (`1e-05`, not `0.00001`).
+        let geometry = RawValue::from_string(crate::summary::python_floats(&geometry, true))
+            .map_err(|e| sqlx::Error::Decode(e.into()))?;
         routes.push(RouteLine {
             id,
             slug,
