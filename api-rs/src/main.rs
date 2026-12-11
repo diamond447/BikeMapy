@@ -4,6 +4,7 @@
 //! writes to it. Django keeps the schema, the admin, ingestion and every write.
 
 mod config;
+mod healthcheck;
 mod viewport;
 
 use std::sync::Arc;
@@ -27,9 +28,18 @@ struct AppState {
     spatial: Spatial,
 }
 
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args().nth(1).as_deref() == Some("healthcheck") {
+        std::process::exit(healthcheck::run());
+    }
+    serve()
+}
+
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
+        // Plain text in container logs; colours only on a terminal.
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("API_RS_LOG")
                 .unwrap_or_else(|_| "info".into()),
@@ -39,6 +49,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Connect lazily so the process starts (and reports unready) before the database.
     let pool = PgPoolOptions::new()
         .max_connections(config.max_connections)
+        // Fail a request (and readiness) quickly instead of queueing for 30 s.
+        .acquire_timeout(std::time::Duration::from_secs(2))
         .connect_lazy_with(config.database.clone());
     let cors = cors_layer(&config);
     let state = Arc::new(AppState {

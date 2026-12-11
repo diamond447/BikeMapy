@@ -18,6 +18,7 @@ nginx ───────┤                                                  
 | viewport with filters (`search`, `category`, ...) or heatmap zooms | answers 501, served by Django |
 | threads, list, detail, GPX download, categories | not yet |
 | `/health/live/`, `/health/ready/` | ported |
+| container image, Compose service | opt-in, not routed by nginx |
 
 A request this port does not serve yet answers **501**, so nginx can pass it to
 Django (see below) and endpoints move over one at a time.
@@ -64,9 +65,30 @@ Django was called in-process; api-rs over HTTP.
 The process used 8 MB of memory idle and 42 MB after those requests, against
 roughly 110 MB per gunicorn worker.
 
+## Running on the server
+
+`docker/api-rs.Dockerfile` builds a distroless image (non-root, no shell) with
+the release binary; the "api-rs image" workflow publishes it as
+`ghcr.io/diamond447/bikemapy-api-rs:sha-<commit>` after CI passes on main and
+smoke-tests it on pull requests. The container's health check is
+`bikemapy-api healthcheck`, which asks `/health/ready/`.
+
+`deploy/compose.api-rs.yml` adds it to the production stack. `deploy/compose.sh`
+includes it when `deploy/.env.production` sets:
+
+```sh
+BIKEMAPY_API_RS=true
+BIKEMAPY_API_RS_IMAGE=ghcr.io/diamond447/bikemapy-api-rs:sha-...@sha256:...
+```
+
+It runs read-only, without capabilities, depends only on `db` and works in lean
+mode too. It publishes on `127.0.0.1:${API_RS_PORT:-8081}` so the host can
+compare it with Django; nginx does not route to it yet. A restore stops it with
+the other database clients.
+
 ## Cutting over, one endpoint at a time
 
-Not deployed yet. The plan once the image exists:
+The plan once measurements on the server look right:
 
 ```nginx
 location = /api/v1/routes/viewport/ {
@@ -79,4 +101,4 @@ location @django { proxy_pass http://backend:8000; }
 
 Rolling back is removing that block. Before the switch the Rust side still
 needs the anonymous rate limit (DRF's `API_ANON_RATE`, or `limit_req` in
-nginx) and a container image.
+nginx).

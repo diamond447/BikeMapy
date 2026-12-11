@@ -181,9 +181,12 @@ def test_launch_rehearsal_runtime_env_points_the_crawler_at_the_synthetic_forum(
     assert values["BIKEFORUM_ALLOWED_ORIGINS"] == "http://host.docker.internal:43123"
 
 
-@pytest.mark.parametrize(("flag", "lean"), [("true", True), ("false", False), (None, False)])
+@pytest.mark.parametrize(
+    ("flag", "lean", "api_rs"),
+    [("true", True, False), ("false", False, False), (None, False, False), (None, False, True)],
+)
 def test_compose_wrapper_adds_the_lean_override_only_when_enabled(
-    tmp_path: Path, flag: str | None, lean: bool
+    tmp_path: Path, flag: str | None, lean: bool, api_rs: bool
 ) -> None:
     root = Path(__file__).parents[3]
     fake_bin = tmp_path / "bin"
@@ -192,7 +195,11 @@ def test_compose_wrapper_adds_the_lean_override_only_when_enabled(
     fake_docker.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
     fake_docker.chmod(0o755)
     env_file = tmp_path / ".env.production"
-    env_file.write_text("POSTGRES_DB=bikemapy\n" + (f"BIKEMAPY_LEAN={flag}\n" if flag else ""))
+    env_file.write_text(
+        "POSTGRES_DB=bikemapy\n"
+        + (f"BIKEMAPY_LEAN={flag}\n" if flag else "")
+        + ("BIKEMAPY_API_RS=true\n" if api_rs else "")
+    )
 
     result = subprocess.run(
         [str(root / "deploy" / "compose.sh"), "config", "--services"],
@@ -211,6 +218,59 @@ def test_compose_wrapper_adds_the_lean_override_only_when_enabled(
     assert args[-2:] == ["config", "--services"]
     assert any(arg.endswith("compose.production.yml") for arg in args)
     assert any(arg.endswith("compose.lean.yml") for arg in args) is lean
+    assert any(arg.endswith("compose.api-rs.yml") for arg in args) is api_rs
+    files = [args[index + 1] for index, arg in enumerate(args) if arg == "-f"]
+    assert files[0].endswith("compose.production.yml"), "overlays must follow the base file"
+
+
+@pytest.mark.parametrize("lean", [False, True])
+def test_api_rs_overlay_adds_a_locked_down_read_only_service(tmp_path: Path, lean: bool) -> None:
+    """api-rs needs only the database, publishes on loopback and runs without privileges."""
+    docker = shutil.which("docker")
+    if docker is None:
+        pytest.skip("Docker is required to render the production Compose model")
+
+    root = Path(__file__).parents[3]
+    env_file = tmp_path / ".env.production"
+    example = (root / "deploy" / ".env.production.example").read_text()
+    env_file.write_text(f"BIKEMAPY_ENV_FILE={env_file}\n{example}")
+    environment = {key: value for key, value in os.environ.items() if key != "COMPOSE_PROFILES"}
+    overlays = ["compose.lean.yml", "compose.api-rs.yml"] if lean else ["compose.api-rs.yml"]
+    files = [
+        arg
+        for name in ["compose.production.yml", *overlays]
+        for arg in ("-f", str(root / "deploy" / name))
+    ]
+
+    result = subprocess.run(
+        [docker, "compose", "--project-directory", str(root), "--env-file", str(env_file)]
+        + files
+        + ["config", "--format", "json"],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        env=environment,
+    )
+    assert result.returncode == 0, result.stderr
+    services = json.loads(result.stdout)["services"]
+    if lean:
+        assert services.keys() == {"db", "backend", "proxy", "api-rs"}
+    api_rs = services["api-rs"]
+    assert api_rs["image"].startswith("ghcr.io/diamond447/bikemapy-api-rs@sha256:")
+    assert api_rs["restart"] == "unless-stopped"
+    assert api_rs["read_only"] is True
+    assert api_rs["cap_drop"] == ["ALL"]
+    assert api_rs["security_opt"] == ["no-new-privileges:true"]
+    assert api_rs["depends_on"].keys() == {"db"}
+    assert api_rs["environment"]["API_RS_BIND"] == "0.0.0.0:8001"
+    assert api_rs["healthcheck"]["test"] == [
+        "CMD",
+        "/usr/local/bin/bikemapy-api",
+        "healthcheck",
+    ]
+    [port] = api_rs["ports"]
+    assert (port["host_ip"], port["target"], str(port["published"])) == ("127.0.0.1", 8001, "8081")
 
 
 @pytest.mark.parametrize(

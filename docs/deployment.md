@@ -124,6 +124,15 @@ profile-gated, then set the flag and run `$COMPOSE up -d`. In the release and
 rollback commands, list `backend proxy` instead of `backend worker beat proxy`.
 To go back, remove the flag and run `$COMPOSE up -d`.
 
+## Rust read API (optional)
+
+`BIKEMAPY_API_RS=true` and an immutable `BIKEMAPY_API_RS_IMAGE` make
+`deploy/compose.sh` add `deploy/compose.api-rs.yml`: the Rust implementation of
+the public read endpoints, reading the same database. It publishes on
+`127.0.0.1:${API_RS_PORT:-8081}` and nginx does not route to it yet; see
+[`api-rs/README.md`](../api-rs/README.md). To remove it, stop and remove the
+`api-rs` service, then unset the flag.
+
 ## Health checks
 
 | Endpoint | Meaning |

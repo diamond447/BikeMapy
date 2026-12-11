@@ -36,7 +36,8 @@ def test_backup_and_restore_only_touch_services_in_the_active_compose_model(name
     assert "$COMPOSE config --services" in script
     # The default must follow the BIKEMAPY_LEAN toggle so cron jobs agree.
     assert 'COMPOSE="${COMPOSE:-$(dirname "$0")/compose.sh}"' in script
-    assert "writers=\"$(active_services 'backend|worker|beat')\"" in script
+    services = "backend|worker|beat|api-rs" if name == "restore.sh" else "backend|worker|beat"
+    assert f"writers=\"$(active_services '{services}')\"" in script
     for hardcoded in ("backend worker beat", "start db redis"):
         assert hardcoded not in script
 
