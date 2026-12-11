@@ -71,6 +71,41 @@ def test_run_periodic_tasks_runs_the_beat_schedule_without_the_crawl() -> None:
     assert {line.removesuffix(": ok") for line in lines} == scheduled - {crawl}
 
 
+def test_switched_off_crawler_leaves_the_beat_schedule() -> None:
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "from config import settings; "
+                "tasks = {e['task'] for e in settings.CELERY_BEAT_SCHEDULE.values()}; "
+                "assert 'bikemapy.ingestion.incremental_bikeforum_crawl' not in tasks; "
+                "assert 'bikemapy.ingestion.reconcile_extractions' in tasks"
+            ),
+        ],
+        env={
+            **os.environ,
+            "CRAWLER_ENABLED": "false",
+            "DJANGO_DATABASE_ENGINE": "django.db.backends.sqlite3",
+            "PYTHONPATH": "backend",
+        },
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@override_settings(CRAWLER_ENABLED=False)
+def test_run_periodic_tasks_skips_the_crawl_when_the_crawler_is_off() -> None:
+    app.loader.import_default_modules()
+    crawl = app.tasks["bikemapy.ingestion.incremental_bikeforum_crawl"]
+    out = StringIO()
+    with patch.object(crawl, "run", side_effect=AssertionError("crawled")):
+        call_command("run_periodic_tasks", "--with-crawl", stdout=out)
+    assert "bikemapy.ingestion.incremental_bikeforum_crawl: skipped" in out.getvalue()
+
+
 def test_run_periodic_tasks_reports_failed_tasks() -> None:
     app.loader.import_default_modules()
     task = app.tasks["bikemapy.reports.retain_closed_reports"]
