@@ -1,0 +1,35 @@
+# The Rust read API (api-rs/), beside Django. Added by deploy/compose.sh when
+# deploy/.env.production sets BIKEMAPY_API_RS=true. It only reads PostgreSQL;
+# nginx does not route to it yet, so it is reachable on API_RS_PORT for
+# measurements and parity checks only.
+services:
+  api-rs:
+    image: ${BIKEMAPY_API_RS_IMAGE:?Select an immutable sha image for api-rs}
+    restart: unless-stopped
+    init: true
+    env_file: ${BIKEMAPY_ENV_FILE:-.env.production}
+    environment:
+      API_RS_BIND: 0.0.0.0:8001
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ports:
+      # Loopback by default: only the host itself reaches it.
+      - "${API_RS_PUBLISH_BIND:-127.0.0.1}:${API_RS_PORT:-8081}:8001"
+    networks:
+      default: {}
+      proxy: {}
+    depends_on:
+      db:
+        condition: service_healthy
+        restart: true
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/bikemapy-api", "healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "14"

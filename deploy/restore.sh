@@ -17,7 +17,8 @@ POSTGRES_DB="${POSTGRES_DB:-bikemapy}"
 POSTGRES_USER="${POSTGRES_USER:-bikemapy}"
 # Only the services of the active model; lean mode has no worker, beat or Redis.
 active_services() { $COMPOSE config --services | grep -xE "$1" | tr '\n' ' '; }
-writers="$(active_services 'backend|worker|beat')"
+# api-rs only reads, but must not serve a half-restored database either.
+writers="$(active_services 'backend|worker|beat|api-rs')"
 stores="$(active_services 'db|redis')"
 RESTORE_ATTEMPT_ID="${RESTORE_ATTEMPT_ID:-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
 db_file="$BACKUP_DIR/db-${BACKUP_ID}.dump"
