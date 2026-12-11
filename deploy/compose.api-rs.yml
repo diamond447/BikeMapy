@@ -1,7 +1,7 @@
 # The Rust read API (api-rs/), beside Django. Added by deploy/compose.sh when
 # deploy/.env.production sets BIKEMAPY_API_RS=true. It only reads PostgreSQL and
-# the GPX payloads; nginx does not route to it yet, so it is reachable on
-# API_RS_PORT for measurements and parity checks only.
+# the GPX payloads. It publishes on API_RS_PORT for comparisons; nginx routes
+# reads to it only with BIKEMAPY_API_RS_ROUTES=true (compose.api-rs-routes.yml).
 services:
   api-rs:
     image: ${BIKEMAPY_API_RS_IMAGE:?Select an immutable sha image for api-rs}

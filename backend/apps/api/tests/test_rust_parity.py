@@ -7,6 +7,7 @@ test database, so these tests use real transactions.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import socket
@@ -763,8 +764,11 @@ def test_route_geometry_keeps_full_precision(
     assert bare == {"detail": "['public route has no geometry']"}
 
 
-def _raw(base: str, path: str) -> tuple[int, bytes, Message]:
-    request = urllib.request.Request(base + path, headers={"Host": "testserver"})
+def _raw(base: str, path: str, proto: str | None = None) -> tuple[int, bytes, Message]:
+    headers = {"Host": "testserver"}
+    if proto:
+        headers["X-Forwarded-Proto"] = proto
+    request = urllib.request.Request(base + path, headers=headers)
     try:
         with urllib.request.urlopen(request, timeout=10) as response:
             return response.status, response.read(), response.headers
@@ -904,3 +908,77 @@ def test_debug_keeps_hsts_off(rust_api: str) -> None:
     with urllib.request.urlopen(request, timeout=10) as response:
         assert "Strict-Transport-Security" not in response.headers
         assert response.headers["X-Frame-Options"] == "DENY"
+
+
+def _nginx_harness() -> Any:
+    """The launcher of config/tests/test_nginx_api_rs_routing.py (not a package)."""
+
+    path = Path(__file__).parents[3] / "config" / "tests" / "test_nginx_api_rs_routing.py"
+    spec = importlib.util.spec_from_file_location("nginx_api_rs_routing", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.nginx
+def test_through_nginx_each_read_comes_from_api_rs_as_django_answers_it(
+    live_server: Any, detail_catalogue: dict[str, str], tmp_path: Path
+) -> None:
+    """The production Nginx routes, the real binary and Django side by side."""
+
+    harness = _nginx_harness()
+    if harness.NGINX is None:
+        pytest.skip("requires the nginx binary")
+    gpx = _route("nginx-gpx", [[16.91, 49.41], [16.93, 49.43]], storage_key=harness.GPX_KEY)
+    django_base = live_server.url
+    django_port = int(django_base.rsplit(":", 1)[1])
+    nginx_dir = tmp_path / "nginx"
+    nginx_dir.mkdir()
+    media = nginx_dir / "media"
+    lake = detail_catalogue["lake-loop"]
+    reads = {
+        "/api/v1/": "api-rs",
+        "/api/v1/routes/?page_size=2": "api-rs",
+        "/api/v1/routes/?search=okruh&page=1": "api-rs",
+        "/api/v1/routes/threads/?near=16.55,49.21": "api-rs",
+        f"/api/v1/routes/viewport/?{BRNO}&zoom=12": "api-rs",
+        f"/api/v1/routes/viewport/?{BRNO}&zoom=12&author=pepa": "api-rs",
+        f"/api/v1/routes/viewport/?{BRNO}&zoom=6": "api-rs",
+        f"/api/v1/routes/{lake}/?include=geometry": "api-rs",
+        f"/api/v1/routes/{lake}/geometry/": "api-rs",
+        "/api/v1/routes/by-slug/lake-loop/": "api-rs",
+        "/api/v1/routes/by-slug/no-such-route/": "api-rs",
+        "/api/v1/routes/viewport/?zoom=x": "api-rs",
+        # A path Django's converters would not match: api-rs answers 501, Django serves it.
+        f"/api/v1/routes/{lake.upper()}/": "django",
+    }
+    with (
+        _serve(
+            DJANGO_MEDIA_ROOT=str(media), GPX_INTERNAL_REDIRECT="true", DJANGO_DEBUG="false"
+        ) as rust_base,
+        override_settings(MEDIA_ROOT=media, GPX_INTERNAL_REDIRECT=True),
+    ):
+        rust_port = int(rust_base.rsplit(":", 1)[1])
+        port = harness._start_nginx(
+            nginx_dir, api_rs_port=rust_port, django_port=django_port, routes=True
+        )
+        try:
+            proxy = f"http://127.0.0.1:{port}"
+            for path, upstream in reads.items():
+                status, body, headers = _raw(proxy, path)
+                django_status, django_body, _ = _raw(django_base, path, proto="https")
+                assert (path, headers["X-BikeMapy-Upstream"]) == (path, upstream)
+                assert (path, status) == (path, django_status)
+                if headers.get("Content-Type") == "application/json":
+                    assert json.loads(body) == json.loads(django_body), path
+                else:  # Django's own HTML 404 for a path no pattern matches.
+                    assert body == django_body, path
+            status, body, headers = _raw(proxy, f"/api/v1/routes/{gpx.pk}/gpx/")
+            assert (status, body) == (200, b"<gpx>payload</gpx>")
+            assert headers["Content-Disposition"] == 'attachment; filename="nginx-gpx.gpx"'
+            # Served by the internal location after api-rs's X-Accel-Redirect.
+            assert headers["X-Content-Type-Options"] == "nosniff"
+            assert "X-Accel-Redirect" not in headers
+        finally:
+            subprocess.run(harness._nginx_args(nginx_dir, "-s", "stop"), check=False)

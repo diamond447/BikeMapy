@@ -8,6 +8,7 @@ names pointed at stub servers. Needs the nginx binary; CI installs it in the
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import socket
 import subprocess
@@ -26,6 +27,8 @@ import pytest
 NGINX = shutil.which("nginx") or ("/usr/sbin/nginx" if Path("/usr/sbin/nginx").exists() else None)
 DEPLOY = Path(__file__).parents[3] / "deploy"
 VIEWPORT = "/api/v1/routes/viewport/?west=14&south=49&east=15&north=50&zoom=10"
+ROUTE_ID = "0b9f3a52-6c1e-4c3e-9a8e-2f1d4c5b6a7e"
+GPX_KEY = "gpx/0b/route.gpx"
 
 pytestmark = [
     pytest.mark.nginx,
@@ -42,13 +45,33 @@ def _free_port() -> int:
 def _stub(name: str) -> ThreadingHTTPServer:
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802 - http.server API
+            path = urlsplit(self.path).path
             query = parse_qs(urlsplit(self.path).query)
+            if name == "api-rs" and path.endswith("/gpx/"):
+                # What api-rs answers with GPX_INTERNAL_REDIRECT=true.
+                self.send_response(200)
+                self.send_header("Content-Type", "application/gpx+xml")
+                self.send_header("Content-Disposition", 'attachment; filename="route.gpx"')
+                self.send_header("X-Accel-Redirect", f"/_protected_gpx/{GPX_KEY}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             status = 200
             if name == "api-rs" and any(query.get("search", [""])[0].strip() for _ in [0]):
                 status = 501
             if name == "api-rs" and query.get("zoom") == ["bad"]:
                 status = 400
-            body = json.dumps({"from": name, "path": urlsplit(self.path).path}).encode()
+            self._answer(status)
+
+        def do_POST(self) -> None:  # noqa: N802 - http.server API
+            length = int(self.headers.get("Content-Length") or 0)
+            self.rfile.read(length)
+            self._answer(405 if name == "api-rs" else 201)
+
+        def _answer(self, status: int) -> None:
+            body = json.dumps(
+                {"from": name, "path": urlsplit(self.path).path, "method": self.command}
+            ).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -65,8 +88,20 @@ def _stub(name: str) -> ThreadingHTTPServer:
 
 def _nginx_args(tmp_path: Path, *extra: str) -> list[str]:
     assert NGINX is not None
-    pid = f"pid {tmp_path / 'nginx.pid'};"
-    return [NGINX, "-p", str(tmp_path), "-c", str(tmp_path / "nginx.conf"), "-g", pid, *extra]
+    directives = f"pid {tmp_path / 'nginx.pid'};"
+    if os.geteuid() == 0:
+        # Workers would run as nobody and could not read the private pytest tmp dir.
+        directives += " user root;"
+    return [
+        NGINX,
+        "-p",
+        str(tmp_path),
+        "-c",
+        str(tmp_path / "nginx.conf"),
+        "-g",
+        directives,
+        *extra,
+    ]
 
 
 def _start_nginx(tmp_path: Path, *, api_rs_port: int, django_port: int, routes: bool) -> int:
@@ -79,10 +114,15 @@ def _start_nginx(tmp_path: Path, *, api_rs_port: int, django_port: int, routes: 
         snippet = snippet.replace("http://backend:8000", f"http://127.0.0.1:{django_port}")
         snippet = snippet.replace("/etc/nginx/proxy_params", str(DEPLOY / "proxy_params"))
         (snippets / "api-rs.conf").write_text(snippet)
+    media = tmp_path / "media"
+    (media / GPX_KEY).parent.mkdir(parents=True)
+    (media / GPX_KEY).write_bytes(b"<gpx>payload</gpx>")
     config = (DEPLOY / "nginx.conf").read_text()
     assert "include /etc/nginx/bikemapy.d/*.conf;" in config
+    assert "alias /app/storage/media/;" in config
     config = (
         config.replace("/etc/nginx/bikemapy.d", str(snippets))
+        .replace("alias /app/storage/media/;", f"alias {media}/;")
         .replace("/etc/nginx/proxy_params", str(DEPLOY / "proxy_params"))
         .replace("http://backend:8000", f"http://127.0.0.1:{django_port}")
         .replace("listen 80;", f"listen 127.0.0.1:{port};")
@@ -105,13 +145,18 @@ def _start_nginx(tmp_path: Path, *, api_rs_port: int, django_port: int, routes: 
     raise RuntimeError("nginx did not listen")
 
 
-def _get(port: int, path: str) -> tuple[int, dict[str, object], Message]:
-    request = urllib.request.Request(f"http://127.0.0.1:{port}{path}")
+def _raw(port: int, path: str, data: bytes | None = None) -> tuple[int, bytes, Message]:
+    request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data)
     try:
         with urllib.request.urlopen(request, timeout=5) as response:
-            return response.status, json.load(response), response.headers
+            return response.status, response.read(), response.headers
     except urllib.error.HTTPError as error:
-        return error.code, json.load(error), error.headers
+        return error.code, error.read(), error.headers
+
+
+def _get(port: int, path: str, data: bytes | None = None) -> tuple[int, dict[str, object], Message]:
+    status, body, headers = _raw(port, path, data)
+    return status, json.loads(body), headers
 
 
 @pytest.fixture
@@ -161,9 +206,62 @@ def test_client_errors_from_api_rs_pass_through(nginx: int) -> None:
     assert (status, body["from"]) == (400, "api-rs")
 
 
-def test_other_api_paths_stay_on_django(nginx: int) -> None:
-    status, body, _ = _get(nginx, "/api/v1/routes/?page=2")
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/v1/",
+        "/api/v1/routes/",
+        "/api/v1/routes/?page=2&near=16.6,49.2",
+        "/api/v1/routes/threads/?near=16.6,49.2",
+        f"/api/v1/routes/{ROUTE_ID}/",
+        f"/api/v1/routes/{ROUTE_ID}/?include=geometry",
+        f"/api/v1/routes/{ROUTE_ID}/geometry/",
+        "/api/v1/routes/by-slug/okruh-kolem-prehrady/",
+    ],
+)
+def test_the_public_reads_go_to_api_rs(nginx: int, path: str) -> None:
+    status, body, headers = _get(nginx, path)
+    assert (status, body["from"], body["path"]) == (200, "api-rs", urlsplit(path).path)
+    assert headers["X-BikeMapy-Upstream"] == "api-rs"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        f"/api/v1/routes/{ROUTE_ID}/reports/",
+        "/api/v1/analytics/events/",
+        "/api/v1/routes/a/b/",
+        f"/api/v1/routes/{ROUTE_ID}/gpx/extra/",
+        "/api/v1",
+        "/api/v2/routes/",
+        "/api/schema/",
+        "/api/docs/",
+    ],
+)
+def test_other_api_paths_stay_on_django(nginx: int, path: str) -> None:
+    status, body, headers = _get(nginx, path)
     assert (status, body["from"]) == (200, "django")
+    assert "X-BikeMapy-Upstream" not in headers
+
+
+def test_writes_reach_django(nginx: int) -> None:
+    report = f"/api/v1/routes/{ROUTE_ID}/reports/"
+    status, body, _ = _get(nginx, report, data=b'{"reason": "broken"}')
+    assert (status, body["from"], body["method"]) == (201, "django", "POST")
+    # A method api-rs does not answer (405) is Django's to answer.
+    status, body, headers = _get(nginx, "/api/v1/routes/", data=b"{}")
+    assert (status, body["from"], body["method"]) == (201, "django", "POST")
+    assert headers["X-BikeMapy-Upstream"] == "django"
+
+
+def test_gpx_downloads_are_handed_to_the_internal_location(nginx: int) -> None:
+    status, body, headers = _raw(nginx, f"/api/v1/routes/{ROUTE_ID}/gpx/")
+    assert (status, body) == (200, b"<gpx>payload</gpx>")
+    assert headers["Content-Disposition"] == 'attachment; filename="route.gpx"'
+    assert headers["X-Content-Type-Options"] == "nosniff"
+    assert "X-Accel-Redirect" not in headers
+    # The internal location itself is not reachable from outside.
+    assert _raw(nginx, f"/_protected_gpx/{GPX_KEY}")[0] == 404
 
 
 def test_a_stopped_api_rs_falls_back_to_django(
