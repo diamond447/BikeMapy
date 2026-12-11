@@ -6,6 +6,7 @@
 mod config;
 mod filters;
 mod healthcheck;
+mod list;
 mod pagination;
 mod params;
 mod summary;
@@ -26,7 +27,7 @@ use sqlx::postgres::PgPoolOptions;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use config::{Config, Spatial};
-use params::Rejection;
+use params::{Failure, Rejection};
 
 struct AppState {
     pool: PgPool,
@@ -84,6 +85,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         )
         .route("/health/ready/", get(ready))
         .route("/api/v1/routes/viewport/", get(viewport_view))
+        .route(LIST_PATH, get(list_view))
         .route(THREADS_PATH, get(threads_view))
         .layer(cors)
         .with_state(state);
@@ -141,6 +143,7 @@ async fn ready(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
+const LIST_PATH: &str = "/api/v1/routes/";
 const THREADS_PATH: &str = "/api/v1/routes/threads/";
 
 /// The query string as Django's `QueryDict` reads it.
@@ -186,6 +189,25 @@ async fn viewport_view(
     }
 }
 
+async fn list_view(
+    State(state): State<Arc<AppState>>,
+    RawQuery(raw): RawQuery,
+    headers: HeaderMap,
+) -> Response {
+    let raw = raw.unwrap_or_default();
+    let query = query_pairs(&raw);
+    let request = match list::parse(&query) {
+        Ok(request) => request,
+        Err(rejection) => return rejected(rejection),
+    };
+    let base = pagination::absolute_base(&headers, LIST_PATH, state.forwarded_host);
+    match list::query(&state.pool, &request, &query, &raw, &base).await {
+        Ok(body) => json_body(&body, &headers, state.spatial.http_max_age),
+        Err(Failure::Rejected(rejection)) => rejected(rejection),
+        Err(Failure::Database(error)) => internal_error(&error),
+    }
+}
+
 async fn threads_view(
     State(state): State<Arc<AppState>>,
     RawQuery(raw): RawQuery,
@@ -200,8 +222,8 @@ async fn threads_view(
     let base = pagination::absolute_base(&headers, THREADS_PATH, state.forwarded_host);
     match threads::query(&state.pool, &request, &query, &raw, &base).await {
         Ok(body) => json_body(&body, &headers, state.spatial.http_max_age),
-        Err(threads::Failure::Rejected(rejection)) => rejected(rejection),
-        Err(threads::Failure::Database(error)) => internal_error(&error),
+        Err(Failure::Rejected(rejection)) => rejected(rejection),
+        Err(Failure::Database(error)) => internal_error(&error),
     }
 }
 

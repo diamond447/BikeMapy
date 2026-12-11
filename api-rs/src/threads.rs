@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::filters::{self, Filters, push_filters};
 use crate::pagination::{self, Page};
-use crate::params::{Rejection, param};
+use crate::params::{Failure, Rejection, near_point};
 use crate::summary;
 
 #[derive(Debug, PartialEq)]
@@ -20,25 +20,6 @@ pub struct Request {
     /// longitude, latitude
     near: Option<(f64, f64)>,
     filters: Filters,
-}
-
-/// `near_point`: `longitude,latitude` inside the world.
-fn near_point(query: &[(String, String)]) -> Result<Option<(f64, f64)>, Rejection> {
-    let raw = param(query, "near").unwrap_or_default().trim();
-    if raw.is_empty() {
-        return Ok(None);
-    }
-    let parts: Vec<&str> = raw.split(',').collect();
-    let malformed = || Rejection::BadRequest("near must be 'longitude,latitude'".into());
-    let [longitude, latitude] = parts.as_slice() else {
-        return Err(malformed());
-    };
-    let longitude: f64 = longitude.trim().parse().map_err(|_| malformed())?;
-    let latitude: f64 = latitude.trim().parse().map_err(|_| malformed())?;
-    if !((-180.0..=180.0).contains(&longitude) && (-90.0..=90.0).contains(&latitude)) {
-        return Err(Rejection::BadRequest("near is outside the world".into()));
-    }
-    Ok(Some((longitude, latitude)))
 }
 
 /// `near` first, then the filters, as `groups()` reads them.
@@ -194,17 +175,6 @@ pub struct Response {
     previous: Option<String>,
     results: Vec<GroupOut>,
     route_count: usize,
-}
-
-pub enum Failure {
-    Rejected(Rejection),
-    Database(sqlx::Error),
-}
-
-impl From<sqlx::Error> for Failure {
-    fn from(error: sqlx::Error) -> Self {
-        Self::Database(error)
-    }
 }
 
 pub async fn query(
