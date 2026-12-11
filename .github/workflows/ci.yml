@@ -195,12 +195,15 @@ jobs:
           test -x "$BIKEMAPY_API_RS_BIN"
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: '3.13' }
-      - run: sudo apt-get update && sudo apt-get install --no-install-recommends -y gdal-bin libgdal-dev libgeos-dev
+      # nginx runs the production config against stub upstreams.
+      - run: sudo apt-get update && sudo apt-get install --no-install-recommends -y gdal-bin libgdal-dev libgeos-dev nginx
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with: { version: '0.9.26', enable-cache: true }
       - run: uv sync --locked --extra dev
-      - name: Compare api-rs with Django on PostGIS
-        run: uv run --locked --extra dev pytest -m rust_parity --no-cov -rs
+      - name: Compare api-rs with Django on PostGIS, and the Nginx routes to it
+        run: |
+          test -x "$(command -v nginx || echo /usr/sbin/nginx)"
+          uv run --locked --extra dev pytest -m "rust_parity or nginx" --no-cov -rs
 
   production-compose:
     name: Production Compose smoke
