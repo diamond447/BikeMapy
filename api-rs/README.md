@@ -5,9 +5,9 @@ Django backend. Django still owns the database schema (migrations), the admin,
 ingestion and every write; this process only reads PostgreSQL/PostGIS.
 
 ```
-             ┌─ GET /api/v1/routes/viewport/ ─→ api-rs (axum + sqlx)  ─┐
-nginx ───────┤                                                         ├─ PostgreSQL/PostGIS
-             └─ everything else, and 501s ─────→ Django (admin, writes) ┘
+             ┌─ GET /api/v1/routes/{viewport,threads}/ ─→ api-rs (axum + sqlx) ─┐
+nginx ───────┤                                                                  ├─ PostgreSQL/PostGIS
+             └─ everything else, and 501s ──────────→ Django (admin, writes) ───┘
 ```
 
 ## Status
@@ -16,7 +16,8 @@ nginx ───────┤                                                  
 | --- | --- |
 | `GET /api/v1/routes/viewport/`, route lines with every `filter_routes` filter | ported, parity-tested |
 | viewport heatmap zooms | answers 501, served by Django |
-| threads, list, detail, GPX download, categories | not yet |
+| `GET /api/v1/routes/threads/`, thread groups with filters, `near` and pages | ported, parity-tested |
+| list, detail, GPX download, categories | not yet |
 | `/health/live/`, `/health/ready/` | ported |
 | container image, Compose service | opt-in |
 | Nginx routing with Django fallback and rate limit | opt-in (`BIKEMAPY_API_RS_ROUTES`) |
@@ -28,8 +29,14 @@ Filters follow `filter_routes` in `backend/apps/api/views_routes.py`: the same
 SQL expressions (so the full-text and trigram indexes of migration 0005 serve
 both), the same aliases (`min_distance`, `distance_min`, ...), and the same
 error messages in the same order. `year` counts a post's calendar year in
-`Europe/Prague`, Django's `TIME_ZONE`; change `TIME_ZONE` in `viewport.rs` with
-it.
+`Europe/Prague`, Django's `TIME_ZONE`; change `TIME_ZONE` in `filters.rs` with
+it. The same zone is the session time zone, so timestamps render as DRF renders
+them.
+
+Thread groups that tie on their sort key (latest update, or distance with
+`near`) keep route id order; Django keeps whatever order PostgreSQL returned.
+The `next`/`previous` links are built from `Host` and `X-Forwarded-Proto`
+(and `X-Forwarded-Host` with `USE_X_FORWARDED_HOST`), as Django builds them.
 
 ## Build and run
 
