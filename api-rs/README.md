@@ -5,9 +5,9 @@ Django backend. Django still owns the database schema (migrations), the admin,
 ingestion and every write; this process only reads PostgreSQL/PostGIS.
 
 ```
-             ┌─ GET /api/v1/routes/ (list, viewport, threads, detail) ─→ api-rs (axum + sqlx) ─┐
-nginx ───────┤                                                                                 ├─ PostgreSQL/PostGIS
-             └─ everything else, and 501s ─────────────────────────→ Django (admin, writes) ───┘
+             ┌─ public GETs under /api/v1/ ──────────→ api-rs (axum + sqlx) ─┬─ PostgreSQL/PostGIS
+nginx ───────┤                                                             └─ GPX volume (read-only)
+             └─ everything else, and 501s ──────→ Django (admin, writes) ──── both
 ```
 
 ## Status
@@ -19,13 +19,16 @@ nginx ───────┤                                                  
 | `GET /api/v1/routes/threads/`, thread groups with filters, `near` and pages | ported, parity-tested |
 | `GET /api/v1/routes/`, the list with filters, search rank, `near` and pages | ported, parity-tested |
 | `GET /api/v1/routes/<id>/` and `/routes/by-slug/<slug>/`, the detail with `include=geometry` | ported, parity-tested |
-| GPX download, geometry, categories, API root | not yet |
+| `GET /api/v1/routes/<id>/geometry/`, the selected route's full geometry | ported, parity-tested |
+| `GET /api/v1/routes/<id>/gpx/`, X-Accel-Redirect or the file itself | ported, parity-tested |
+| `GET /api/v1/`, the API root | ported, byte for byte |
 | `/health/live/`, `/health/ready/` | ported |
+| writes (`POST` reports, analytics events), admin, accounts, `/health/crawler/` | stay on Django |
 | container image, Compose service | opt-in |
 | Nginx routing with Django fallback and rate limit | opt-in (`BIKEMAPY_API_RS_ROUTES`) |
 
 A request this port does not serve yet answers **501**, so nginx can pass it to
-Django (see below) and endpoints move over one at a time. So does a detail path
+Django (see below) and endpoints move over one at a time. So does a route path
 Django's URL converters would not match (an uppercase UUID, a slug outside
 `[-a-zA-Z0-9_]`), so Django keeps answering those as it always has.
 
@@ -42,6 +45,16 @@ Thread groups that tie on their sort key (latest update, or distance with
 The `next`/`previous` links are built from `Host` and `X-Forwarded-Proto`
 (and `X-Forwarded-Host` with `USE_X_FORWARDED_HOST`), as Django builds them.
 
+GPX downloads apply Django's checks (approved version, a storage key that is
+relative and without `..`, a file that exists under `DJANGO_MEDIA_ROOT`). With
+`GPX_INTERNAL_REDIRECT=true` they hand the file to nginx's internal
+`/_protected_gpx/` location, as Django does; otherwise they send it.
+
+Every response carries the headers Django's `SecurityMiddleware` and
+`XFrameOptionsMiddleware` add with the settings.py values: `nosniff`,
+`Referrer-Policy` and `Cross-Origin-Opener-Policy` `same-origin`,
+`X-Frame-Options: DENY`, and HSTS on HTTPS requests unless `DJANGO_DEBUG`.
+
 ## Build and run
 
 ```sh
@@ -53,15 +66,17 @@ POSTGRES_HOST=localhost POSTGRES_PASSWORD=... ./target/release/bikemapy-api
 Configuration uses the backend's variable names, so both can read
 `deploy/.env.production`: `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_DB`,
 `POSTGRES_USER`, `POSTGRES_PASSWORD` (or one `DATABASE_URL`),
-`CORS_ALLOWED_ORIGINS`, `READ_ONLY_PREVIEW_ORIGIN_REGEX` and the `SPATIAL_*`
-limits. Its own: `API_RS_BIND` (default `0.0.0.0:8001`),
+`CORS_ALLOWED_ORIGINS`, `READ_ONLY_PREVIEW_ORIGIN_REGEX`, the `SPATIAL_*`
+limits, `USE_X_FORWARDED_HOST`, `DJANGO_DEBUG`, `DJANGO_MEDIA_ROOT` (default
+`/app/storage/media`) and `GPX_INTERNAL_REDIRECT`. Its own: `API_RS_BIND` (default `0.0.0.0:8001`),
 `API_RS_DB_MAX_CONNECTIONS` (default 5) and `API_RS_LOG` (default `info`).
 
 ## Parity with Django
 
 `backend/apps/api/tests/test_rust_parity.py` starts the binary against the
 pytest database, sends the same requests to both implementations and compares
-status, JSON and `Cache-Control`, including error responses. CI runs it in the
+status, JSON and `Cache-Control` (GPX: the bytes and download headers;
+security headers as in production), including error responses. CI runs it in the
 "Rust read API" job on every change to `api-rs/` or the backend, so a Django
 migration that breaks a query here fails the pull request.
 
@@ -100,8 +115,8 @@ BIKEMAPY_API_RS=true
 BIKEMAPY_API_RS_IMAGE=ghcr.io/diamond447/bikemapy-api-rs:sha-...@sha256:...
 ```
 
-It runs read-only, without capabilities, depends only on `db` and works in lean
-mode too. It publishes on `127.0.0.1:${API_RS_PORT:-8081}` so the host can
+It runs read-only, without capabilities, depends only on `db`, mounts the GPX
+volume read-only and works in lean mode too. It publishes on `127.0.0.1:${API_RS_PORT:-8081}` so the host can
 compare it with Django; Nginx routes to it only with `BIKEMAPY_API_RS_ROUTES=true` (below). A restore stops it with
 the other database clients.
 

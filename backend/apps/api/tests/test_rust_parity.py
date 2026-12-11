@@ -16,15 +16,19 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from decimal import Decimal
 from email.message import Message
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
 import pytest
+from django.core.files.base import ContentFile
+from django.core.files.storage import default_storage
 from django.db import connection
-from django.test import Client
+from django.test import Client, override_settings
 
 from apps.catalogue.fields import _GIS_AVAILABLE
 from apps.catalogue.models import (
@@ -61,14 +65,17 @@ def _free_port() -> int:
         return int(probe.getsockname()[1])
 
 
-@pytest.fixture
-def rust_api() -> Iterator[str]:
+@contextmanager
+def _serve(**extra_env: str) -> Iterator[str]:
+    """Run the binary against the test database, with `extra_env` on top."""
+
     settings = connection.settings_dict
     port = _free_port()
     env = {
         key: value
         for key, value in os.environ.items()
-        if not key.startswith(("POSTGRES_", "SPATIAL_")) and key != "DATABASE_URL"
+        if not key.startswith(("POSTGRES_", "SPATIAL_", "GPX_", "DJANGO_"))
+        and key != "DATABASE_URL"
     }
     env.update(
         API_RS_BIND=f"127.0.0.1:{port}",
@@ -78,6 +85,7 @@ def rust_api() -> Iterator[str]:
         POSTGRES_DB=settings["NAME"],
         POSTGRES_USER=settings["USER"],
         POSTGRES_PASSWORD=settings["PASSWORD"],
+        **extra_env,
     )
     process = subprocess.Popen([BINARY], env=env)
     base = f"http://127.0.0.1:{port}"
@@ -99,6 +107,12 @@ def rust_api() -> Iterator[str]:
         process.wait(timeout=10)
 
 
+@pytest.fixture
+def rust_api() -> Iterator[str]:
+    with _serve() as base:
+        yield base
+
+
 PRAGUE = ZoneInfo("Europe/Prague")
 
 
@@ -116,6 +130,7 @@ def _route(
     thread: ForumThread | None = None,
     storage_key: str | None = None,
     elevation_profile: list[dict[str, float]] | None = None,
+    full_geometry: bool = True,
     **titles: str,
 ) -> Route:
     forum_author, _ = ForumAuthor.objects.get_or_create(username=author)
@@ -138,7 +153,7 @@ def _route(
         source=source,
         checksum=f"parity-{slug}",
         storage_key=f"gpx/parity-{slug}.gpx" if storage_key is None else storage_key,
-        normalized_geometry=line,
+        normalized_geometry=line if full_geometry else None,
         simplified_geometry=line,
         distance_m=Decimal(distance_m),
         ascent_m=Decimal(ascent_m),
@@ -688,3 +703,204 @@ def test_the_route_detail_covers_variants_profiles_and_links(
 def test_paths_django_would_not_match_are_left_to_it(rust_api: str, path: str) -> None:
     status, _, _ = _rust(rust_api, "", path)
     assert status == 501
+
+
+def test_the_api_root_matches_django_byte_for_byte(rust_api: str) -> None:
+    django = Client().get("/api/v1/")
+    with urllib.request.urlopen(rust_api + "/api/v1/", timeout=10) as response:
+        assert response.status == django.status_code
+        assert response.read() == django.content
+        assert response.headers["Content-Type"] == django["Content-Type"]
+
+
+@pytest.fixture
+def geometry_catalogue(detail_catalogue: dict[str, str]) -> dict[str, str]:
+    """Adds a public route whose approved version lost its full geometry."""
+
+    bare = _route(
+        "bare", [[16.6, 49.2], [16.7, 49.3]], display_title="Bez geometrie", full_geometry=False
+    )
+    return {**detail_catalogue, "bare": str(bare.pk)}
+
+
+def _ids(path: str, ids: dict[str, str]) -> str:
+    for slug, route_id in ids.items():
+        path = path.replace(f"{{{slug}}}", route_id)
+    return path
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/v1/routes/{precise}/geometry/",
+        "/api/v1/routes/{override}/geometry/",
+        "/api/v1/routes/{generated}/geometry/",
+        "/api/v1/routes/{profiled}/geometry/",
+        "/api/v1/routes/{lake-loop}/geometry/",
+        # 404 with the ValidationError messages.
+        "/api/v1/routes/{bare}/geometry/",
+        "/api/v1/routes/{hidden}/geometry/",
+        "/api/v1/routes/00000000-0000-4000-8000-000000000000/geometry/",
+    ],
+)
+def test_route_geometry_matches_django(
+    rust_api: str, geometry_catalogue: dict[str, str], path: str
+) -> None:
+    path = _ids(path, geometry_catalogue)
+    django = Client().get(path)
+    status, body, headers = _rust(rust_api, "", path)
+    assert status == django.status_code
+    assert body == django.json(), _differences(body, django.json())[:5]
+    assert headers.get("Cache-Control") == django.get("Cache-Control")
+
+
+def test_route_geometry_keeps_full_precision(
+    rust_api: str, geometry_catalogue: dict[str, str]
+) -> None:
+    _, body, _ = _rust(rust_api, "", f"/api/v1/routes/{geometry_catalogue['profiled']}/geometry/")
+    assert body["geometry"]["coordinates"][1][0] == 16.61234567890123
+    _, bare, _ = _rust(rust_api, "", f"/api/v1/routes/{geometry_catalogue['bare']}/geometry/")
+    assert bare == {"detail": "['public route has no geometry']"}
+
+
+def _raw(base: str, path: str) -> tuple[int, bytes, Message]:
+    request = urllib.request.Request(base + path, headers={"Host": "testserver"})
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return response.status, response.read(), response.headers
+    except urllib.error.HTTPError as error:
+        return error.code, error.read(), error.headers
+
+
+GPX_HEADERS = ("Content-Type", "Content-Disposition", "X-Accel-Redirect", "Cache-Control")
+
+
+@pytest.fixture
+def gpx_catalogue(detail_catalogue: dict[str, str], tmp_path: Path) -> Iterator[dict[str, str]]:
+    """GPX payloads on disk: present, missing, unsafe keys, awkward names."""
+
+    routes = dict(detail_catalogue)
+    for slug, key in (
+        ("odd-name", "gpx/trasa č. 1 (final)+.gpx"),
+        ("escaping", "../outside.gpx"),
+        ("absolute", str(tmp_path / "absolute.gpx")),
+        ("dotted", "gpx/./parity-dotted.gpx"),
+    ):
+        routes[slug] = str(_route(slug, [[16.6, 49.2], [16.7, 49.3]], storage_key=key).pk)
+    media = tmp_path / "media"
+    (tmp_path / "outside.gpx").write_bytes(b"<gpx>outside</gpx>")
+    (tmp_path / "absolute.gpx").write_bytes(b"<gpx>absolute</gpx>")
+    with override_settings(MEDIA_ROOT=media):
+        for name, payload in (
+            ("gpx/parity-lake-loop.gpx", b'<?xml version="1.0"?><gpx>lake</gpx>'),
+            ("gpx/parity-precise.gpx", b"<gpx>precise</gpx>"),
+            ("gpx/trasa č. 1 (final)+.gpx", "<gpx>č</gpx>".encode()),
+            ("gpx/parity-dotted.gpx", b"<gpx>dotted</gpx>"),
+        ):
+            assert default_storage.save(name, ContentFile(payload)) == name
+        yield {**routes, "media": str(media)}
+
+
+GPX_PATHS = [
+    "/api/v1/routes/{lake-loop}/gpx/",
+    "/api/v1/routes/{precise}/gpx/",
+    "/api/v1/routes/{odd-name}/gpx/",
+    "/api/v1/routes/{dotted}/gpx/",
+    # 404: no file, no key, unsafe keys, no public route.
+    "/api/v1/routes/{override}/gpx/",
+    "/api/v1/routes/{profiled}/gpx/",
+    "/api/v1/routes/{escaping}/gpx/",
+    "/api/v1/routes/{absolute}/gpx/",
+    "/api/v1/routes/{hidden}/gpx/",
+    "/api/v1/routes/00000000-0000-4000-8000-000000000000/gpx/",
+]
+
+
+@pytest.mark.parametrize("internal_redirect", [True, False], ids=["x-accel", "file"])
+def test_gpx_downloads_match_django(gpx_catalogue: dict[str, str], internal_redirect: bool) -> None:
+    media = gpx_catalogue["media"]
+    flag = "true" if internal_redirect else "false"
+    with (
+        _serve(DJANGO_MEDIA_ROOT=media, GPX_INTERNAL_REDIRECT=flag) as base,
+        override_settings(MEDIA_ROOT=media, GPX_INTERNAL_REDIRECT=internal_redirect),
+    ):
+        for template in GPX_PATHS:
+            path = _ids(template, gpx_catalogue)
+            django = Client().get(path)
+            content = (
+                b"".join(django.streaming_content)  # type: ignore[attr-defined]
+                if django.streaming
+                else django.content
+            )
+            status, body, headers = _raw(base, path)
+            assert (template, status) == (template, django.status_code)
+            assert (template, body) == (template, content)
+            for name in GPX_HEADERS:
+                assert (template, name, headers.get(name)) == (template, name, django.get(name))
+
+
+def test_gpx_downloads_serve_and_hand_off_the_payloads(gpx_catalogue: dict[str, str]) -> None:
+    lake = f"/api/v1/routes/{gpx_catalogue['lake-loop']}/gpx/"
+    odd = f"/api/v1/routes/{gpx_catalogue['odd-name']}/gpx/"
+    media = gpx_catalogue["media"]
+    with _serve(DJANGO_MEDIA_ROOT=media, GPX_INTERNAL_REDIRECT="true") as base:
+        status, body, headers = _raw(base, odd)
+        assert (status, body) == (200, b"")
+        assert headers["X-Accel-Redirect"] == (
+            "/_protected_gpx/gpx/trasa%20%C4%8D.%201%20%28final%29%2B.gpx"
+        )
+        assert headers["X-Content-Type-Options"] == "nosniff"
+    with _serve(DJANGO_MEDIA_ROOT=media) as base:
+        status, body, headers = _raw(base, lake)
+        assert (status, body) == (200, b'<?xml version="1.0"?><gpx>lake</gpx>')
+        assert headers["Content-Disposition"] == 'attachment; filename="lake-loop.gpx"'
+        escaping = f"/api/v1/routes/{gpx_catalogue['escaping']}/gpx/"
+        assert _raw(base, escaping)[:2] == (404, b'{"detail":"GPX download is unavailable."}')
+
+
+SECURITY_HEADERS = (
+    "Strict-Transport-Security",
+    "X-Content-Type-Options",
+    "Referrer-Policy",
+    "Cross-Origin-Opener-Policy",
+    "X-Frame-Options",
+)
+
+
+@pytest.mark.parametrize("proto", ["https", "http"])
+def test_security_headers_match_django_in_production(
+    detail_catalogue: dict[str, str], proto: str
+) -> None:
+    paths = [
+        "/api/v1/",
+        "/api/v1/routes/?page_size=1",
+        "/api/v1/routes/threads/",
+        f"/api/v1/routes/{detail_catalogue['lake-loop']}/",
+        f"/api/v1/routes/{detail_catalogue['lake-loop']}/geometry/",
+        "/api/v1/routes/by-slug/no-such-route/",
+        "/api/v1/routes/viewport/?west=16.5&south=49&east=16.8&north=49.3&zoom=12",
+        "/api/v1/routes/viewport/?west=x",
+    ]
+    production = {
+        "SECURE_HSTS_SECONDS": 31536000,
+        "SECURE_HSTS_INCLUDE_SUBDOMAINS": True,
+        "SECURE_HSTS_PRELOAD": True,
+    }
+    with _serve(DJANGO_DEBUG="false") as base, override_settings(**production):
+        for path in paths:
+            django = Client().get(path, HTTP_X_FORWARDED_PROTO=proto)
+            request = urllib.request.Request(base + path, headers={"X-Forwarded-Proto": proto})
+            try:
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    headers = response.headers
+            except urllib.error.HTTPError as error:
+                headers = error.headers
+            for name in SECURITY_HEADERS:
+                assert (path, name, headers.get(name)) == (path, name, django.get(name))
+
+
+def test_debug_keeps_hsts_off(rust_api: str) -> None:
+    request = urllib.request.Request(rust_api + "/api/v1/", headers={"X-Forwarded-Proto": "https"})
+    with urllib.request.urlopen(request, timeout=10) as response:
+        assert "Strict-Transport-Security" not in response.headers
+        assert response.headers["X-Frame-Options"] == "DENY"

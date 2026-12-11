@@ -5,10 +5,12 @@
 
 mod config;
 mod filters;
+mod gpx;
 mod healthcheck;
 mod list;
 mod pagination;
 mod params;
+mod selected;
 mod summary;
 mod threads;
 mod viewport;
@@ -34,6 +36,9 @@ struct AppState {
     spatial: Spatial,
     /// Django's `USE_X_FORWARDED_HOST`, for the absolute pagination links.
     forwarded_host: bool,
+    gpx: gpx::Storage,
+    /// Django's `DEBUG`: no HSTS.
+    debug: bool,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -77,6 +82,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         pool,
         spatial: config.spatial.clone(),
         forwarded_host: config.forwarded_host,
+        gpx: config.gpx.clone(),
+        debug: config.debug,
     });
     let app = Router::new()
         .route(
@@ -84,11 +91,18 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             get(|| async { Json(json!({"status": "live"})) }),
         )
         .route("/health/ready/", get(ready))
+        .route("/api/v1/", get(api_root))
         .route("/api/v1/routes/viewport/", get(viewport_view))
         .route(LIST_PATH, get(list_view))
         .route(THREADS_PATH, get(threads_view))
         .route("/api/v1/routes/{route_id}/", get(detail_by_id))
         .route("/api/v1/routes/by-slug/{slug}/", get(detail_by_slug))
+        .route("/api/v1/routes/{route_id}/geometry/", get(geometry_view))
+        .route("/api/v1/routes/{route_id}/gpx/", get(gpx_view))
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&state),
+            security_headers,
+        ))
         .layer(cors)
         .with_state(state);
     let listener = tokio::net::TcpListener::bind(config.bind).await?;
@@ -129,6 +143,44 @@ fn cors_layer(config: &Config) -> CorsLayer {
                     || regex.as_ref().is_some_and(|regex| regex.is_match(origin))
             })
         }))
+}
+
+/// What Django's `SecurityMiddleware` and `XFrameOptionsMiddleware` add, with
+/// the settings.py values.
+async fn security_headers(
+    State(state): State<Arc<AppState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    // `request.is_secure()` through `SECURE_PROXY_SSL_HEADER`.
+    let secure = request
+        .headers()
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.split(',').next().unwrap_or_default().trim() == "https");
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    if secure && !state.debug {
+        headers
+            .entry(header::STRICT_TRANSPORT_SECURITY)
+            .or_insert(HeaderValue::from_static(
+                "max-age=31536000; includeSubDomains; preload",
+            ));
+    }
+    for (name, value) in [
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::REFERRER_POLICY, "same-origin"),
+        (
+            header::HeaderName::from_static("cross-origin-opener-policy"),
+            "same-origin",
+        ),
+        (header::X_FRAME_OPTIONS, "DENY"),
+    ] {
+        headers
+            .entry(name)
+            .or_insert(HeaderValue::from_static(value));
+    }
+    response
 }
 
 async fn ready(State(state): State<Arc<AppState>>) -> Response {
@@ -237,7 +289,7 @@ async fn detail_by_id(
     // A path Django's URL patterns would not match is left to Django.
     match django_uuid(&route_id) {
         Some(id) => detail(&state, summary::Lookup::Id(id), raw, &headers).await,
-        None => rejected(Rejection::NotImplemented("paths outside the URL patterns")),
+        None => outside_patterns(),
     }
 }
 
@@ -250,7 +302,7 @@ async fn detail_by_slug(
     if django_slug(&slug) {
         detail(&state, summary::Lookup::Slug(slug), raw, &headers).await
     } else {
-        rejected(Rejection::NotImplemented("paths outside the URL patterns"))
+        outside_patterns()
     }
 }
 
@@ -269,17 +321,99 @@ async fn detail(
         .any(|item| item.trim() == "geometry");
     let base = pagination::absolute_base(headers, LIST_PATH, state.forwarded_host);
     match summary::detail(&state.pool, &lookup, include_geometry, &base).await {
-        Ok(Some(body)) => (
-            [(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/json"),
-            )],
-            body.get().to_owned(),
-        )
-            .into_response(),
+        Ok(Some(body)) => plain_json(&body),
         Ok(None) => rejected(Rejection::NotFound("No Route matches the given query.")),
         Err(error) => internal_error(&error),
     }
+}
+
+/// `api_root`, byte for byte (Django's `JsonResponse` separators).
+async fn api_root() -> Response {
+    (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
+        r#"{"service": "bikemapy-api", "version": "v1"}"#,
+    )
+        .into_response()
+}
+
+fn outside_patterns() -> Response {
+    rejected(Rejection::NotImplemented("paths outside the URL patterns"))
+}
+
+/// A DRF `Response` without cache headers.
+fn plain_json(body: &serde_json::value::RawValue) -> Response {
+    (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
+        body.get().to_owned(),
+    )
+        .into_response()
+}
+
+/// `SelectedRouteView`.
+async fn geometry_view(
+    State(state): State<Arc<AppState>>,
+    Path(route_id): Path<String>,
+) -> Response {
+    let Some(id) = django_uuid(&route_id) else {
+        return outside_patterns();
+    };
+    match selected::route(&state.pool, id).await {
+        Ok(selected::Selected::Found(body)) => plain_json(&body),
+        Ok(selected::Selected::Missing(detail)) => rejected(Rejection::NotFound(detail)),
+        Err(error) => internal_error(&error),
+    }
+}
+
+/// `RouteGpxDownloadView`.
+async fn gpx_view(State(state): State<Arc<AppState>>, Path(route_id): Path<String>) -> Response {
+    let Some(id) = django_uuid(&route_id) else {
+        return outside_patterns();
+    };
+    let download = match gpx::download(&state.pool, &state.gpx, id).await {
+        Ok(download) => download,
+        Err(error) => return internal_error(&error),
+    };
+    let (disposition, mut response) = match download {
+        gpx::Download::NoRoute => {
+            return rejected(Rejection::NotFound("No Route matches the given query."));
+        }
+        gpx::Download::Unavailable => {
+            return rejected(Rejection::NotFound("GPX download is unavailable."));
+        }
+        gpx::Download::Redirect {
+            location,
+            disposition,
+        } => {
+            let mut response = StatusCode::OK.into_response();
+            let headers = response.headers_mut();
+            match HeaderValue::from_str(&location) {
+                Ok(location) => headers.insert("x-accel-redirect", location),
+                Err(error) => return internal_error(&error),
+            };
+            headers.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            (disposition, response)
+        }
+        gpx::Download::File { body, disposition } => (disposition, body.into_response()),
+    };
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/gpx+xml"),
+    );
+    match HeaderValue::from_str(&disposition) {
+        Ok(disposition) => headers.insert(header::CONTENT_DISPOSITION, disposition),
+        Err(error) => return internal_error(&error),
+    };
+    response
 }
 
 async fn threads_view(
