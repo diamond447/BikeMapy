@@ -273,6 +273,12 @@ def test_api_rs_overlay_adds_a_locked_down_read_only_service(tmp_path: Path, lea
     assert api_rs["security_opt"] == ["no-new-privileges:true"]
     assert api_rs["depends_on"].keys() == {"db"}
     assert api_rs["environment"]["API_RS_BIND"] == "0.0.0.0:8001"
+    [volume] = api_rs["volumes"]
+    assert (volume["source"], volume["target"], volume["read_only"]) == (
+        "gpx_data",
+        "/app/storage",
+        True,
+    )
     assert api_rs["healthcheck"]["test"] == [
         "CMD",
         "/usr/local/bin/bikemapy-api",

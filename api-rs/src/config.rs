@@ -59,6 +59,9 @@ pub struct Config {
     pub spatial: Spatial,
     /// Django's `USE_X_FORWARDED_HOST`.
     pub forwarded_host: bool,
+    pub gpx: crate::gpx::Storage,
+    /// Django's `DEBUG`, which turns HSTS off.
+    pub debug: bool,
 }
 
 impl Config {
@@ -94,6 +97,12 @@ impl Config {
             },
             spatial: Spatial::from_env()?,
             forwarded_host: flag("USE_X_FORWARDED_HOST"),
+            gpx: crate::gpx::Storage {
+                // The backend image's path; production sets it explicitly.
+                media_root: text("DJANGO_MEDIA_ROOT", "/app/storage/media").into(),
+                internal_redirect: flag("GPX_INTERNAL_REDIRECT"),
+            },
+            debug: flag_or("DJANGO_DEBUG", true),
         })
     }
 }
@@ -104,10 +113,13 @@ fn text(name: &str, default: &str) -> String {
 
 /// `env_bool` in settings.py.
 fn flag(name: &str) -> bool {
-    matches!(
-        text(name, "false").to_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    )
+    flag_or(name, false)
+}
+
+fn flag_or(name: &str, default: bool) -> bool {
+    env::var(name).map_or(default, |value| {
+        matches!(value.to_lowercase().as_str(), "1" | "true" | "yes" | "on")
+    })
 }
 
 fn number<T: std::str::FromStr>(name: &str, default: T) -> Result<T, String>
