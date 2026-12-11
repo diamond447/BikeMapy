@@ -525,3 +525,65 @@ def test_the_thread_groups_cover_multi_route_threads_and_summaries(
     assert singles["karst"]["reviewed"] is False
     assert singles["karst"]["sources"][0]["last_checked_at"] == "2024-03-31T01:30:15.123456+01:00"
     assert body["route_count"] == sum(group["route_count"] for group in body["results"])
+
+
+ROUTES = "/api/v1/routes/"
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "",
+        "page_size=4",
+        "page_size=4&page=2",
+        "page_size=4&page=last&b=%C5%99",
+        "page_size=0",
+        "page=",
+        # Search orders by rank, then the latest update; near is then not read.
+        "search=okruh",
+        "search=Brno",
+        "search=okruh kolem přehrady",
+        "search=okruh&near=x",
+        "near=16.55,49.21",
+        "near=16.55,49.21&page_size=3&page=2",
+        "near=14.05,50.05&loop_status=unknown",
+        "author=Jana",
+        "year=2020",
+        "min_distance=12000&max_ascent_m=350",
+        "category=mtb",
+        "thread={thread}",
+        "source_status=available",
+        f"{BRNO}",
+        "west=16.5&south=49&east=16.6&north=49.25",
+        # Errors: the filters before near, then 404 for a missing page.
+        "near=x",
+        "near=200,0",
+        "year=x&near=x",
+        "max_distance=far",
+        "page=9",
+        "page=-1",
+    ],
+)
+def test_route_list_matches_django(
+    rust_api: str, thread_catalogue: dict[str, int], query: str
+) -> None:
+    query = _encoded(query.format(**thread_catalogue))
+    django = Client().get(f"{ROUTES}?{query}")
+    status, body, headers = _rust(rust_api, query, ROUTES)
+    assert status == django.status_code
+    assert body == django.json(), _differences(body, django.json())[:5]
+    if status == 200:
+        assert headers.get("Cache-Control") == django["Cache-Control"]
+
+
+def test_the_route_list_orders_by_rank_and_nearness(
+    rust_api: str, thread_catalogue: dict[str, int]
+) -> None:
+    def slugs(query: str) -> list[str]:
+        _, body, _ = _rust(rust_api, query, ROUTES)
+        return [route["slug"] for route in body["results"]]
+
+    # Equal ranks fall back to the latest update.
+    assert slugs("search=okruh") == ["lake-second", "lake-loop"]
+    assert slugs("near=14.05,50.05&page_size=1") == ["merged-away"]
+    assert len(slugs("page_size=100")) == 13

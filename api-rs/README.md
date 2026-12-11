@@ -5,9 +5,9 @@ Django backend. Django still owns the database schema (migrations), the admin,
 ingestion and every write; this process only reads PostgreSQL/PostGIS.
 
 ```
-             ┌─ GET /api/v1/routes/{viewport,threads}/ ─→ api-rs (axum + sqlx) ─┐
-nginx ───────┤                                                                  ├─ PostgreSQL/PostGIS
-             └─ everything else, and 501s ──────────→ Django (admin, writes) ───┘
+             ┌─ GET /api/v1/routes/ (list, viewport, threads) ─→ api-rs (axum + sqlx) ─┐
+nginx ───────┤                                                                         ├─ PostgreSQL/PostGIS
+             └─ everything else, and 501s ─────────────────→ Django (admin, writes) ───┘
 ```
 
 ## Status
@@ -17,7 +17,8 @@ nginx ───────┤                                                  
 | `GET /api/v1/routes/viewport/`, route lines with every `filter_routes` filter | ported, parity-tested |
 | viewport heatmap zooms | answers 501, served by Django |
 | `GET /api/v1/routes/threads/`, thread groups with filters, `near` and pages | ported, parity-tested |
-| list, detail, GPX download, categories | not yet |
+| `GET /api/v1/routes/`, the list with filters, search rank, `near` and pages | ported, parity-tested |
+| detail, GPX download, categories | not yet |
 | `/health/live/`, `/health/ready/` | ported |
 | container image, Compose service | opt-in |
 | Nginx routing with Django fallback and rate limit | opt-in (`BIKEMAPY_API_RS_ROUTES`) |

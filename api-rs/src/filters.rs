@@ -5,6 +5,12 @@ use sqlx::{Postgres, QueryBuilder};
 use crate::params::{Rejection, decimal, integer, param, stripped};
 
 /// Django's `TIME_ZONE`, in which `posted_at__year` draws a year's bounds.
+/// `SearchVector` over a route's titles, as `filter_routes` builds it (and as
+/// migration 0005 indexes it).
+pub const ROUTE_SEARCH_VECTOR: &str = "((to_tsvector('simple'::regconfig, COALESCE(r.display_title, '')) \
+     || to_tsvector('simple'::regconfig, COALESCE(r.generated_title, ''))) \
+     || to_tsvector('simple'::regconfig, COALESCE(r.thread_title, '')))";
+
 pub const TIME_ZONE: &str = "Europe/Prague";
 
 /// `filter_routes`' numeric parameters, aliases included, in its order:
@@ -163,12 +169,9 @@ fn push_search_matches(sql: &mut QueryBuilder<'_, Postgres>, search: &str, threa
 /// approved version `v`. Same expressions as Django, so the same indexes serve.
 pub fn push_filters(sql: &mut QueryBuilder<'_, Postgres>, filters: &Filters) {
     if let Some(search) = &filters.search {
-        sql.push(
-            " AND (((to_tsvector('simple'::regconfig, COALESCE(r.display_title, '')) \
-               || to_tsvector('simple'::regconfig, COALESCE(r.generated_title, ''))) \
-               || to_tsvector('simple'::regconfig, COALESCE(r.thread_title, ''))) \
-             @@ websearch_to_tsquery('simple'::regconfig, ",
-        )
+        sql.push(format_args!(
+            " AND ({ROUTE_SEARCH_VECTOR} @@ websearch_to_tsquery('simple'::regconfig, "
+        ))
         .push_bind(search.clone())
         .push(") OR r.display_title % ")
         .push_bind(search.clone())
