@@ -40,15 +40,14 @@ def _not_modified(request: Request, etag: str) -> bool:
     return etag in {value.strip().removeprefix("W/") for value in candidates}
 
 
-def cached_public_json(method: Callable[..., Any]) -> Callable[..., Any]:
-    """Serve a GET from rendered JSON when an anonymous client asked the same before."""
-
+def _public_json(method: Callable[..., Any], *, store: bool) -> Callable[..., Any]:
     @wraps(method)
     def wrapper(view: Any, request: Request, *args: Any, **kwargs: Any) -> Any:
         ttl = int(getattr(settings, "PUBLIC_RESPONSE_CACHE_TTL", 300))
-        store = caches[CACHE_ALIAS]
-        key = _cache_key(request) if ttl > 0 and not request.user.is_authenticated else None
-        entry = store.get(key) if key else None
+        cache = caches[CACHE_ALIAS]
+        anonymous = not request.user.is_authenticated
+        key = _cache_key(request) if store and ttl > 0 and anonymous else None
+        entry = cache.get(key) if key else None
         if entry is None:
             response = method(view, request, *args, **kwargs)
             if not isinstance(response, Response) or response.status_code != 200:
@@ -57,7 +56,7 @@ def cached_public_json(method: Callable[..., Any]) -> Callable[..., Any]:
             etag = f'"{hashlib.sha256(body).hexdigest()[:32]}"'
             entry = (zlib.compress(body, 1), etag)
             if key:
-                store.set(key, entry, ttl)
+                cache.set(key, entry, ttl)
         packed, etag = entry
         max_age = int(getattr(settings, "SPATIAL_HTTP_MAX_AGE", 60))
         headers = {"ETag": etag, "Cache-Control": f"public, max-age={max_age}"}
@@ -68,3 +67,19 @@ def cached_public_json(method: Callable[..., Any]) -> Callable[..., Any]:
         )
 
     return wrapper
+
+
+def cached_public_json(method: Callable[..., Any]) -> Callable[..., Any]:
+    """Serve a GET from rendered JSON when an anonymous client asked the same before."""
+
+    return _public_json(method, store=True)
+
+
+def public_json(method: Callable[..., Any]) -> Callable[..., Any]:
+    """The headers of `cached_public_json` (public max-age, ETag, 304) without the store.
+
+    For reads with fields no cache epoch follows (a review, descriptions, variants):
+    they are rendered every time, and only HTTP caches keep them, for the max-age.
+    """
+
+    return _public_json(method, store=False)

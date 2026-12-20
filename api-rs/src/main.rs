@@ -438,7 +438,7 @@ async fn detail_by_slug(
     }
 }
 
-/// `RouteDetailView`: no response cache, as in Django.
+/// `RouteDetailView`, with the headers of `public_json`: public max-age, ETag, 304.
 async fn detail(
     state: &AppState,
     lookup: summary::Lookup,
@@ -453,7 +453,11 @@ async fn detail(
         .any(|item| params::python_strip(item) == "geometry");
     let base = pagination::absolute_base(headers, LIST_PATH, state.forwarded_host);
     match summary::detail(&state.pool, &lookup, include_geometry, &base).await {
-        Ok(Some(body)) => plain_json(&body),
+        Ok(Some(body)) => cached_json(
+            body.get().as_bytes().to_vec(),
+            headers,
+            state.spatial.http_max_age,
+        ),
         Ok(None) => rejected(Rejection::NotFound("No Route matches the given query.")),
         Err(error) => unanswered(&error),
     }
@@ -473,18 +477,6 @@ async fn api_root() -> Response {
 
 fn outside_patterns() -> Response {
     rejected(Rejection::NotImplemented("paths outside the URL patterns"))
-}
-
-/// A DRF `Response` without cache headers.
-fn plain_json(body: &serde_json::value::RawValue) -> Response {
-    (
-        [(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        )],
-        escape_line_separators(body.get().as_bytes().to_vec()),
-    )
-        .into_response()
 }
 
 /// DRF's `JSONRenderer` writes U+2028 and U+2029 as escapes; PostgreSQL and
@@ -514,16 +506,21 @@ fn escape_line_separators(body: Vec<u8>) -> Vec<u8> {
     escaped
 }
 
-/// `SelectedRouteView`.
+/// `SelectedRouteView`, with the headers of `public_json`: public max-age, ETag, 304.
 async fn geometry_view(
     State(state): State<Arc<AppState>>,
     route_id: Result<Path<String>, PathRejection>,
+    headers: HeaderMap,
 ) -> Response {
     let Some(id) = path_text(route_id).as_deref().and_then(django_uuid) else {
         return outside_patterns();
     };
     match selected::route(&state.pool, id).await {
-        Ok(selected::Selected::Found(body)) => plain_json(&body),
+        Ok(selected::Selected::Found(body)) => cached_json(
+            body.get().as_bytes().to_vec(),
+            &headers,
+            state.spatial.http_max_age,
+        ),
         Ok(selected::Selected::Missing(detail)) => rejected(Rejection::NotFound(detail)),
         Err(error) => unanswered(&error),
     }
