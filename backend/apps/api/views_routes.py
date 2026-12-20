@@ -59,7 +59,7 @@ from apps.catalogue.spatial import (
 )
 
 from .pagination import RoutePagination
-from .response_cache import cached_public_json
+from .response_cache import cached_public_json, public_json
 from .serializers import (
     RouteSerializer,
     RouteSummarySerializer,
@@ -588,6 +588,7 @@ class RouteThreadListView(APIView):
 class RouteDetailView(APIView):
     """Resolve by stable UUID; a slug is only a readable alternate lookup."""
 
+    @public_json
     def get(
         self, request: Request, route_id: UUID | None = None, slug: str | None = None
     ) -> Response:
@@ -661,6 +662,7 @@ class RouteGpxDownloadView(APIView):
 
 @extend_schema(responses=SpatialRouteSerializer)
 class SelectedRouteView(APIView):
+    @public_json
     def get(self, request: Request, route_id: UUID) -> Response:
         del request
         try:

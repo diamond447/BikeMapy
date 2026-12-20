@@ -161,6 +161,23 @@ def test_detail_exposes_profile_and_keeps_review_badge_narrow(public_route: Rout
     assert payload["reviewed"] is True
 
 
+def test_detail_and_geometry_are_cacheable_for_a_minute_and_answer_304(
+    public_route: Route,
+) -> None:
+    for path in (
+        f"/api/v1/routes/{public_route.pk}/",
+        f"/api/v1/routes/by-slug/{public_route.slug}/",
+        f"/api/v1/routes/{public_route.pk}/geometry/",
+    ):
+        first = Client().get(path)
+        assert first["Cache-Control"] == "public, max-age=60"
+        again = Client().get(path, HTTP_IF_NONE_MATCH=f"W/{first['ETag']}")
+        assert (again.status_code, again["ETag"]) == (304, first["ETag"])
+    missing = Client().get("/api/v1/routes/00000000-0000-4000-8000-000000000000/")
+    assert missing.status_code == 404
+    assert "Cache-Control" not in missing
+
+
 def test_gpx_download_uses_backend_origin_and_serves_only_existing_payload(
     public_route: Route, tmp_path: Path
 ) -> None:

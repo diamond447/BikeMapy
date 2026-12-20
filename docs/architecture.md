@@ -88,7 +88,10 @@ views if the catalogue grows past the route limit of one response.
 Viewport responses are bounded (2,000 routes, 10,000 cells, 90° span), cached
 for 60 seconds with epoch-based invalidation, and sent with
 `Cache-Control: public, max-age=60` and an `ETag`. The frontend snaps
-viewports to the tile grid so nearby positions share a URL. After a bulk
+viewports to the tile grid so nearby positions share a URL. The list and
+thread groups are cached and sent the same way; a route's detail and geometry
+carry the same headers but are rendered every time, because their reviews,
+descriptions and variants change without advancing an epoch. After a bulk
 import, run `manage.py rebuild_spatial_products`; it also refreshes the
 planner statistics.
 

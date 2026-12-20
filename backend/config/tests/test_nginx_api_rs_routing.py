@@ -153,8 +153,12 @@ def _start_nginx(tmp_path: Path, *, api_rs_port: int, django_port: int, routes: 
     raise RuntimeError("nginx did not listen")
 
 
-def _raw(port: int, path: str, data: bytes | None = None) -> tuple[int, bytes, Message]:
-    request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data)
+def _raw(
+    port: int, path: str, data: bytes | None = None, headers: dict[str, str] | None = None
+) -> tuple[int, bytes, Message]:
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{port}{path}", data=data, headers=headers or {}
+    )
     try:
         with urllib.request.urlopen(request, timeout=5) as response:
             return response.status, response.read(), response.headers
@@ -349,3 +353,20 @@ def test_a_burst_beyond_the_limit_is_throttled_with_json(nginx: int) -> None:
     assert body == {"detail": "Request was throttled."}
     assert headers["Retry-After"] == "1"
     assert answers[0][0] == 200
+
+
+def _statuses_from(port: int, clients: list[str]) -> list[int]:
+    return [_raw(port, VIEWPORT, headers={"CF-Connecting-IP": client})[0] for client in clients]
+
+
+def test_the_addresses_of_one_ipv6_64_share_a_limit(nginx: int) -> None:
+    # Spelled out and compressed, 70 addresses of 2001:db8:1:2::/64.
+    one_64 = [f"2001:db8:1:2:{i:x}:0:0:1" for i in range(35)]
+    one_64 += [f"2001:db8:1:2::{i:x}" for i in range(1, 36)]
+    assert 429 in _statuses_from(nginx, one_64)
+    assert _statuses_from(nginx, ["2001:db8:1:3::1", "2001:db8:1::1"]) == [200, 200]
+
+
+def test_ipv4_addresses_keep_a_limit_each(nginx: int) -> None:
+    clients = [f"203.0.113.{i}" for i in range(1, 71)] + ["::ffff:198.51.100.1"] * 2
+    assert set(_statuses_from(nginx, clients)) == {200}

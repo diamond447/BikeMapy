@@ -159,7 +159,8 @@ and `deploy/restore.sh` runs it after a restore; a missing grant makes api-rs
 answer `503`, which falls back to Django. The script refuses a role it did not
 create, and sends PostgreSQL a SCRAM verifier, never the password itself.
 
-Nginx limits each client (`CF-Connecting-IP`) on these routes to 2 requests/s
+Nginx limits each client (`CF-Connecting-IP`; an IPv6 client by its /64, since
+one connection usually holds a whole /64) on these routes to 2 requests/s
 with a burst of 60 (Django's anonymous throttle is 120/minute) and 8 requests
 in flight, answering `429` with `{"detail":"Request was throttled."}` and
 `Retry-After: 1`. It reads api-rs answers into its buffers (spilling to a
@@ -168,7 +169,8 @@ with a 10-connection pool and a 512 MB memory limit.
 
 The Nginx access log records `upstream` (`api-rs` or `django`, from
 `X-BikeMapy-Upstream`), `upstream_status` (each upstream tried: `503 : 200`
-is a fallback) and `upstream_time`. Only a fallback logs `"upstream":"django"`
+is a fallback; `502`, `503` or `504` first means api-rs failed, `501` or `405` a
+request left to Django on purpose) and `upstream_time`. Only a fallback logs `"upstream":"django"`
 (reads Nginx always sends to Django log an empty `upstream`), so count them
 with `$COMPOSE logs --since 1h proxy | grep -c '"upstream":"django"'`. GPX
 downloads handed to Nginx log an empty `upstream` too.
