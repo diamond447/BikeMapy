@@ -181,8 +181,10 @@ def main(argv: list[str] | None = None) -> int:
     host = args.host or env.get("PUBLIC_HOST") or None
     origin = args.origin or (env.get("CORS_ALLOWED_ORIGINS") or "").split(",")[0] or None
 
-    def pair(path: str, extra: dict[str, str] | None = None) -> tuple[Answer, Answer]:
-        token = f"{time.time_ns()}-{next(_unique)}"
+    def pair(
+        path: str, extra: dict[str, str] | None = None, token: str | None = None
+    ) -> tuple[Answer, Answer]:
+        token = token or f"{time.time_ns()}-{next(_unique)}"
         django = fetch(django_base, path, host, token, extra)
         time.sleep(args.pause)
         if django[2].get("X-BikeMapy-Upstream") == "api-rs":
@@ -228,10 +230,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{name}: {len(rust[1]) // 1024} kB, {verdict}")
             print(f"  django {summary(timings['django'])}")
             print(f"  rust   {summary(timings['rust'])}")
-        # A conditional request answers 304 on both sides.
-        django, _ = pair(ROUTES)
+        # A conditional request answers 304 on both sides. It repeats the first
+        # request's _cmp token: the list's links carry it, so the ETag depends on it.
+        token = f"{time.time_ns()}-{next(_unique)}"
+        django, _ = pair(ROUTES, token=token)
         if etag := django[2].get("ETag"):
-            django, rust = pair(ROUTES, {"If-None-Match": etag})
+            django, rust = pair(ROUTES, {"If-None-Match": etag}, token=token)
             found = [] if django[0] == rust[0] == 304 else [f"{django[0]} vs {rust[0]}"]
             mismatches += bool(found)
             print("list, If-None-Match: " + ("same" if not found else "DIFFERENT: " + found[0]))
