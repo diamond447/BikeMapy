@@ -285,6 +285,10 @@ describe('BikeMapy route discovery', () => {
       'href',
       'https://github.com/diamond447/BikeMapy/blob/main/docs/removal-policy.md',
     )
+    expect(screen.getByRole('link', { name: 'Source code (AGPL-3.0)' })).toHaveAttribute(
+      'href',
+      'https://github.com/diamond447/BikeMapy',
+    )
     expect(
       screen.getByText(/independent project; no affiliation with mapy\.com/i),
     ).toBeInTheDocument()

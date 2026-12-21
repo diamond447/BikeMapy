@@ -18,7 +18,7 @@ OpenStreetMap or Waymarked Trails.
 
 Source links, post URLs, author names, dates, titles and derived geometry are
 shown for attribution and discovery. Forum posts, maps, tiles, GPX files,
-names and logos are not covered by BikeMapy's MIT licence; use them only under
+names and logos are not covered by BikeMapy's source code licence (AGPL-3.0); use them only under
 their own terms or with the rights holder's permission. Do not remove the map
 attribution.
 
