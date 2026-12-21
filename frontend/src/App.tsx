@@ -142,7 +142,8 @@ function App() {
   const viewport = useViewport(
     view,
     filters,
-    mapReady,
+    // Wait briefly for the snapshot, so its first view sends no viewport request.
+    mapReady && routeSnapshot.settled,
     retryToken,
     copy,
     openThread?.id ?? null,
@@ -296,6 +297,7 @@ function App() {
     mapData: viewport.data,
     snapshot: routeSnapshot.snapshot,
     snapshotFilter: viewport.snapshotFilter,
+    routesLoading: viewport.loading,
     onSnapshotError: routeSnapshot.fail,
     selected,
     selectedId,

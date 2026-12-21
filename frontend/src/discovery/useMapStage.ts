@@ -173,6 +173,8 @@ type MapStageOptions = {
   snapshot: RouteSnapshot | null
   /** Draw the routes from the snapshot, filtered by this, instead of mapData. */
   snapshotFilter: ExpressionSpecification | null
+  /** The viewport API is loading the routes the map shows next. */
+  routesLoading: boolean
   /** The snapshot's tiles failed: the caller goes back to the viewport API. */
   onSnapshotError: () => void
   selected: SpatialRoute | null
@@ -196,6 +198,7 @@ export function useMapStage({
   mapData,
   snapshot,
   snapshotFilter,
+  routesLoading,
   onSnapshotError,
   selected,
   selectedId,
@@ -220,6 +223,8 @@ export function useMapStage({
   const onSnapshotErrorRef = useRef(onSnapshotError)
   const [snapshotShown, setSnapshotShown] = useState(false)
   const [snapshotRouteCount, setSnapshotRouteCount] = useState(0)
+  // The snapshot's lines in view have loaded since its layers were last shown.
+  const [snapshotDrawn, setSnapshotDrawn] = useState(false)
   useEffect(() => {
     copyRef.current = copy
     viewRef.current = view
@@ -520,10 +525,13 @@ export function useMapStage({
   useEffect(() => {
     const map = mapRef.current
     if (!map || !mapReady) return
-    // The snapshot draws the routes: clear what an earlier filtered view left.
+    // The snapshot draws the routes: clear what an earlier filtered view left, once
+    // the snapshot's lines are on the map (until then the old lines stay).
     const data: ViewportResponse | null =
       mapData ??
-      (snapshotFilter ? { mode: 'routes', zoom: 0, cells: [], routes: [], truncated: false } : null)
+      (snapshotFilter && snapshotDrawn
+        ? { mode: 'routes', zoom: 0, cells: [], routes: [], truncated: false }
+        : null)
     if (!data) return
     const heatSource = map.getSource(HEAT_SOURCE) as GeoJSONSource | undefined
     const routeSource = map.getSource(ROUTE_SOURCE) as GeoJSONSource | undefined
@@ -569,10 +577,11 @@ export function useMapStage({
       map.setFilter('hovered-route', ['==', ['get', 'routeId'], hoveredRouteId ?? ''])
     // mapNode is a stable DOM ref owned by the composition layer.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hoveredRouteId, mapData, mapReady, selectedId, snapshotFilter])
+  }, [hoveredRouteId, mapData, mapReady, selectedId, snapshotDrawn, snapshotFilter])
 
   // The snapshot's source and layers, added once it loads, under the hover and the
-  // selected route. They stay while filters hide them, so tiles are not fetched again.
+  // selected route. Filters only hide them (a hidden layer drops its tiles, which
+  // come back from the HTTP cache when it shows again).
   useEffect(() => {
     const map = mapRef.current
     const maplibregl = mapLibreRef.current
@@ -626,12 +635,27 @@ export function useMapStage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mapReady, snapshot])
 
+  // Switching to the API keeps the snapshot's lines until the API's arrive, as a
+  // filter change keeps the old API lines.
+  const snapshotVisible =
+    snapshotShown && (snapshotFilter !== null || (routesLoading && mapData === null))
   useEffect(() => {
     const map = mapRef.current
     if (!map || !snapshotShown) return
     for (const layer of SNAPSHOT_LAYERS)
       if (map.getLayer(layer))
-        map.setLayoutProperty(layer, 'visibility', snapshotFilter ? 'visible' : 'none')
+        map.setLayoutProperty(layer, 'visibility', snapshotVisible ? 'visible' : 'none')
+    setSnapshotDrawn(false)
+    if (!snapshotVisible) return
+    const drawn = () => setSnapshotDrawn(true)
+    map.once('idle', drawn)
+    return () => {
+      map.off('idle', drawn)
+    }
+  }, [snapshotShown, snapshotVisible])
+  useEffect(() => {
+    const map = mapRef.current
+    if (!map || !snapshotShown) return
     if (!snapshotFilter || typeof map.setFilter !== 'function') return
     map.setFilter('snapshot-routes-halo', snapshotFilter)
     map.setFilter('snapshot-routes', snapshotFilter)

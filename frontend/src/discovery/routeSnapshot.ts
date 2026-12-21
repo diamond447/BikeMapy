@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ExpressionSpecification } from 'maplibre-gl'
 
 import { apiBaseUrl } from '../api/client'
@@ -69,9 +69,11 @@ export function snapshotRouteId(snapshot: RouteSnapshot, featureId: unknown): st
   return typeof featureId === 'number' ? (snapshot.ids[featureId - 1] ?? null) : null
 }
 
+/** The current snapshot; `known` again when it is still the current version. */
 export async function loadRouteSnapshot(
   signal?: AbortSignal,
   pointer: string = snapshotPointerUrl(),
+  known: RouteSnapshot | null = null,
 ): Promise<RouteSnapshot> {
   const response = await fetch(pointer, { signal })
   if (!response.ok) throw new Error(`snapshot pointer: ${response.status}`)
@@ -79,6 +81,7 @@ export async function loadRouteSnapshot(
   const version = current.version
   if (typeof version !== 'string' || !VERSION.test(version))
     throw new Error('unexpected snapshot version')
+  if (known?.version === version) return known
   const tilesUrl = versionFile(pointer, version, current.tiles, 'routes.pmtiles')
   const idsResponse = await fetch(versionFile(pointer, version, current.ids, 'ids.json'), {
     signal,
@@ -100,22 +103,67 @@ export async function loadRouteSnapshot(
 export type RouteSnapshotState = {
   /** Null while loading, when switched off, or after it failed: the map uses the API. */
   snapshot: RouteSnapshot | null
+  /**
+   * The first load is over (or took too long): the map may ask the API now without
+   * the request going to waste once the snapshot arrives.
+   */
+  settled: boolean
   /** The tiles failed to load; give up on the snapshot for this page. */
   fail: () => void
 }
 
-/** Load the snapshot once per page; any failure leaves the map on the viewport API. */
+// How long the map waits for the snapshot before it asks the viewport API.
+export const SNAPSHOT_SETTLE_MS = 1500
+// How often an open page checks for a newer snapshot, so removed routes go away.
+export const SNAPSHOT_REFRESH_MS = 10 * 60 * 1000
+
+/**
+ * Load the snapshot, then check now and then for a newer one; a failed first load
+ * leaves the map on the viewport API. A failed later check keeps the one it has.
+ */
 export function useRouteSnapshot(enabled: boolean = snapshotEnabled()): RouteSnapshotState {
   const [snapshot, setSnapshot] = useState<RouteSnapshot | null>(null)
   const [failed, setFailed] = useState(false)
+  const [waited, setWaited] = useState(false)
+  const snapshotRef = useRef<RouteSnapshot | null>(null)
   useEffect(() => {
     if (!enabled || failed) return
-    const controller = new AbortController()
-    loadRouteSnapshot(controller.signal).then(setSnapshot, () => {
-      if (!controller.signal.aborted) setFailed(true)
-    })
-    return () => controller.abort()
+    let controller = new AbortController()
+    let checkedAt = 0
+    const load = (first: boolean) => {
+      controller.abort()
+      const current = (controller = new AbortController())
+      checkedAt = Date.now()
+      loadRouteSnapshot(current.signal, undefined, snapshotRef.current).then(
+        (next) => {
+          snapshotRef.current = next
+          setSnapshot(next)
+        },
+        () => {
+          if (first && !current.signal.aborted) setFailed(true)
+        },
+      )
+    }
+    const refresh = () => {
+      if (document.visibilityState !== 'hidden' && Date.now() - checkedAt >= SNAPSHOT_REFRESH_MS)
+        load(false)
+    }
+    load(true)
+    const settle = setTimeout(() => setWaited(true), SNAPSHOT_SETTLE_MS)
+    const interval = setInterval(refresh, SNAPSHOT_REFRESH_MS)
+    document.addEventListener('visibilitychange', refresh)
+    return () => {
+      controller.abort()
+      clearTimeout(settle)
+      clearInterval(interval)
+      document.removeEventListener('visibilitychange', refresh)
+    }
   }, [enabled, failed])
   const fail = useCallback(() => setFailed(true), [])
-  return { snapshot: enabled && !failed ? snapshot : null, fail }
+  const active = enabled && !failed
+  return {
+    snapshot: active ? snapshot : null,
+    settled: !active || snapshot !== null || waited,
+    fail,
+  }
 }

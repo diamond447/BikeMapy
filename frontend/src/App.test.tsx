@@ -1710,6 +1710,49 @@ describe('route snapshot', () => {
     expect(MockMap.last!.layout['snapshot-routes']?.visibility).toBe('none')
   })
 
+  it('asks the API while the snapshot is slow and keeps its lines until the snapshot draws', async () => {
+    let release = () => {}
+    const fetchMock = snapshotFetch()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string) =>
+        url.endsWith('/snapshot/current.json')
+          ? new Promise((resolve) => {
+              release = () => resolve(fetchMock(url))
+            })
+          : fetchMock(url),
+      ),
+    )
+    vi.mocked(apiClient.GET).mockImplementation(((path: string) =>
+      Promise.resolve({
+        data: path.includes('/viewport/')
+          ? {
+              mode: 'routes',
+              zoom: 7,
+              data_zoom: 7,
+              cells: [],
+              routes: [{ ...route, geometry }],
+              truncated: false,
+            }
+          : { count: 2, next: null, previous: null, results: [route, secondRoute] },
+        error: undefined,
+      })) as never)
+    render(<App />)
+    await waitFor(() => expect(viewportCalls().length).toBeGreaterThan(0), { timeout: 3000 })
+    const lines = MockMap.last!.sources['browse-routes']!.setData
+    await waitFor(() =>
+      expect(lines).toHaveBeenLastCalledWith(
+        expect.objectContaining({ features: [expect.anything()] }),
+      ),
+    )
+    release()
+    await waitFor(() => expect(MockMap.last?.layout['snapshot-routes']?.visibility).toBe('visible'))
+    // Cleared once the snapshot's tiles are in (the map went idle).
+    await waitFor(() =>
+      expect(lines).toHaveBeenLastCalledWith(expect.objectContaining({ features: [] })),
+    )
+  })
+
   it('goes back to the viewport API when the snapshot tiles fail', async () => {
     vi.stubGlobal('fetch', snapshotFetch())
     render(<App />)

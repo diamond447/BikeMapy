@@ -1,10 +1,14 @@
-import { describe, expect, it } from 'vitest'
+import { act, renderHook } from '@testing-library/react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
+  SNAPSHOT_REFRESH_MS,
+  SNAPSHOT_SETTLE_MS,
   snapshotEnabled,
   snapshotFilter,
   snapshotPointerUrl,
   snapshotRouteId,
+  useRouteSnapshot,
   type RouteSnapshot,
 } from './routeSnapshot'
 import { DEFAULT_FILTERS } from './state'
@@ -56,5 +60,75 @@ describe('route snapshot', () => {
     expect(snapshotPointerUrl('https://api.example.com')).toBe(
       'https://api.example.com/snapshot/current.json',
     )
+  })
+
+  describe('useRouteSnapshot', () => {
+    const versionA = '0123456789abcdef'
+    const versionB = 'fedcba9876543210'
+    // Serves pointers in turn: a version, or null for a failed request.
+    const serve = (versions: (string | null)[]) => {
+      let index = 0
+      return vi.fn(async (url: string) => {
+        if (url.endsWith('/current.json')) {
+          const version = versions[Math.min(index++, versions.length - 1)]
+          if (!version) return { ok: false, status: 503, json: async () => ({}) }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              version,
+              tiles: `v/${version}/routes.pmtiles`,
+              ids: `v/${version}/ids.json`,
+            }),
+          }
+        }
+        return { ok: true, status: 200, json: async () => [url.includes(versionB) ? 'b' : 'a'] }
+      })
+    }
+    const flush = () => act(async () => {})
+    afterEach(() => {
+      vi.useRealTimers()
+      vi.unstubAllGlobals()
+    })
+
+    it('picks up a newer snapshot and keeps the old one when a check fails', async () => {
+      vi.useFakeTimers()
+      const fetchMock = serve([versionA, versionA, null, versionB])
+      vi.stubGlobal('fetch', fetchMock)
+      const { result } = renderHook(() => useRouteSnapshot(true))
+      await flush()
+      const first = result.current.snapshot
+      expect(first?.version).toBe(versionA)
+      expect(result.current.settled).toBe(true)
+
+      // The same version: ids.json is not fetched again, the object stays.
+      await act(async () => vi.advanceTimersByTime(SNAPSHOT_REFRESH_MS))
+      expect(result.current.snapshot).toBe(first)
+      expect(fetchMock.mock.calls.filter(([url]) => url.endsWith('ids.json'))).toHaveLength(1)
+      await act(async () => vi.advanceTimersByTime(SNAPSHOT_REFRESH_MS))
+      expect(result.current.snapshot).toBe(first)
+      await act(async () => vi.advanceTimersByTime(SNAPSHOT_REFRESH_MS))
+      expect(result.current.snapshot?.version).toBe(versionB)
+      expect(result.current.snapshot?.ids).toEqual(['b'])
+    })
+
+    it('lets the map ask the API when the snapshot is slow or fails', async () => {
+      vi.useFakeTimers()
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(() => new Promise(() => {})),
+      )
+      const slow = renderHook(() => useRouteSnapshot(true))
+      expect(slow.result.current.settled).toBe(false)
+      await act(async () => vi.advanceTimersByTime(SNAPSHOT_SETTLE_MS))
+      expect(slow.result.current.settled).toBe(true)
+      expect(slow.result.current.snapshot).toBeNull()
+
+      vi.stubGlobal('fetch', serve([null]))
+      const failed = renderHook(() => useRouteSnapshot(true))
+      await flush()
+      expect(failed.result.current.settled).toBe(true)
+      expect(renderHook(() => useRouteSnapshot(false)).result.current.settled).toBe(true)
+    })
   })
 })

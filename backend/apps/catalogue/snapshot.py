@@ -10,9 +10,13 @@ Layout of ``ROUTE_SNAPSHOT_DIR``::
     v/<version>/routes.pmtiles
     v/<version>/ids.json     route ids; a tile feature's id is its index + 1
 
-A version directory never changes after it is written, so its files can be
-cached for good. ``current.json`` names the newest one; the few versions before
-it stay for browsers that loaded an older ``current.json``.
+A version directory never changes after it is written; caches keep its files
+for a day, so a removed route leaves them within the removal policy's 24 hours.
+``current.json`` names the newest one; the few versions before it stay for
+browsers that loaded an older ``current.json``.
+
+Tiny lines drop out of low-zoom tiles: a route shorter than a pixel at a zoom
+(about 400 m at zoom 7) is missing there, where the viewport API draws a dot.
 """
 
 from __future__ import annotations
@@ -196,13 +200,29 @@ def _tiles(versions: list[int], zoom: int) -> Iterator[tuple[int, bytes]]:
 
 
 def _bounds(versions: list[int]) -> tuple[float, float, float, float]:
+    """Longitude/latitude box of the lines the closest tiles draw."""
+
+    browse = connection.ops.quote_name(RouteBrowseGeometry._meta.db_table)
     version = connection.ops.quote_name(RouteVersion._meta.db_table)
     with connection.cursor() as cursor:
         cursor.execute(
-            f"SELECT ST_XMin(e), ST_YMin(e), ST_XMax(e), ST_YMax(e) FROM ("
-            f" SELECT ST_Extent(simplified_geometry) AS e FROM {version}"
-            f" WHERE id = ANY(%s::bigint[])) extent",
-            [versions],
+            f"""
+            SELECT ST_XMin(e), ST_YMin(e), ST_XMax(e), ST_YMax(e) FROM (
+                SELECT ST_Extent(ST_Transform(COALESCE(
+                    (SELECT browse.geometry FROM {browse} browse
+                      WHERE browse.version_id = version.id
+                        AND browse.zoom = ANY(%(browse_zooms)s)
+                        AND browse.zoom <= %(browse_zoom)s
+                      ORDER BY browse.zoom DESC LIMIT 1),
+                    version.simplified_geometry), 4326)) AS e
+                FROM {version} version WHERE version.id = ANY(%(versions)s::bigint[])
+            ) extent
+            """,
+            {
+                "versions": versions,
+                "browse_zooms": sorted(browse_zooms()),
+                "browse_zoom": _browse_zoom(max_zoom()),
+            },
         )
         row = cursor.fetchone()
     if not row or row[0] is None:
@@ -268,16 +288,30 @@ def _file_digest(*paths: Path) -> str:
     return digest.hexdigest()[:16]
 
 
+def _fsync(path: Path) -> None:
+    """Flush a file or directory to disk, so a crash can't leave current.json
+    naming files that were never written."""
+
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 def _write_atomically(path: Path, content: bytes) -> None:
     handle, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
         with os.fdopen(handle, "wb") as file:
             file.write(content)
+            file.flush()
+            os.fsync(file.fileno())
         os.chmod(temporary, 0o644)
         os.replace(temporary, path)
     except BaseException:
         Path(temporary).unlink(missing_ok=True)
         raise
+    _fsync(path.parent)
 
 
 def _prune(root: Path, keep: int, current: str) -> None:
@@ -296,6 +330,15 @@ def _prune(root: Path, keep: int, current: str) -> None:
     # Leftovers of a build that died half-way.
     for path in root.glob(".build-*"):
         shutil.rmtree(path, ignore_errors=True)
+
+
+def _complete(version_dir: Path) -> bool:
+    """Both files of a version are there and not empty."""
+
+    try:
+        return all((version_dir / name).stat().st_size > 0 for name in (TILES, IDS))
+    except OSError:
+        return False
 
 
 @contextmanager
@@ -333,7 +376,7 @@ def build_route_snapshot(*, force: bool = False, root: Path | None = None) -> Sn
             not force
             and current
             and current.get("fingerprint") == fingerprint
-            and (root / VERSIONS / str(current.get("version")) / TILES).is_file()
+            and _complete(root / VERSIONS / str(current.get("version")))
         ):
             return SnapshotResult(built=False, version=str(current["version"]))
         build = Path(tempfile.mkdtemp(dir=root, prefix=".build-"))
@@ -352,12 +395,16 @@ def build_route_snapshot(*, force: bool = False, root: Path | None = None) -> Sn
             target.parent.mkdir(exist_ok=True)
             for path in (tiles_path, ids_path):
                 os.chmod(path, 0o644)
-            if target.is_dir():
+                _fsync(path)
+            if _complete(target):
                 # The same tiles again (e.g. --force): keep the files caches have.
                 os.utime(target)
             else:
+                # A damaged copy of this version (a crash, a full disk) goes.
+                shutil.rmtree(target, ignore_errors=True)
                 os.chmod(build, 0o755)
                 build.rename(target)
+                _fsync(target.parent)
         finally:
             shutil.rmtree(build, ignore_errors=True)
         _write_atomically(

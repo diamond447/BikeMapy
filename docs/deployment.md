@@ -228,10 +228,12 @@ and remove the `api-rs` service and unset `BIKEMAPY_API_RS`.
 ## Route snapshot
 
 The map draws its route lines from `/snapshot/` (see the architecture notes).
-With Celery, beat rebuilds it every five minutes. In lean mode, add the
-`*/5` line of [`maintenance.cron.example`](../deploy/maintenance.cron.example)
-(`deploy/build-route-snapshot.sh`). The script skips a run while a backup has
-the backend stopped. The first run after a release builds the snapshot; until
+With Celery, beat rebuilds it every five minutes. In lean mode,
+`run_periodic_tasks` leaves it out: add the `2-59/5` line of
+[`maintenance.cron.example`](../deploy/maintenance.cron.example)
+(`deploy/build-route-snapshot.sh`), off the minutes of the backup and the
+hourly tasks. The script skips a run while a backup has the backend stopped,
+also when the backup stops it mid-build. The first run after a release builds the snapshot; until
 then `/snapshot/current.json` answers 404 and the map uses the viewport API.
 Build it at once with:
 
@@ -252,8 +254,10 @@ of the API host:
 ```
 
 with Edge TTL "Use cache-control header if present, bypass cache if not".
-Versioned files then come from the edge for a year and `current.json` for a
-minute. Answers without `Cache-Control`, such as a 404, are not cached.
+Versioned files then come from the edge for a day and `current.json` for a
+minute. Answers without `Cache-Control`, such as a 404, are not cached. After
+an urgent removal, purge `/snapshot/` in Cloudflare once the next build is out
+(see the [removal policy](removal-policy.md)).
 
 ## Health checks
 

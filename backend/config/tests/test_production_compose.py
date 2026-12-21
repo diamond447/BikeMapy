@@ -420,6 +420,44 @@ def test_the_route_snapshot_volume_is_written_by_django_and_read_by_nginx() -> N
     assert "alias /app/snapshot/" in (root / "deploy" / "nginx.conf").read_text()
 
 
+@pytest.mark.parametrize(
+    ("before", "build", "after", "code", "output"),
+    [
+        ("down", 0, "down", 0, "backend is not running; skipped"),
+        ("up", 0, "up", 0, "built"),
+        # A backup stopped the backend mid-build: the next run builds.
+        ("up", 137, "down", 0, "backend stopped during the build; skipped"),
+        ("up", 1, "up", 1, "built"),
+    ],
+)
+def test_route_snapshot_script_skips_a_stopped_backend(
+    tmp_path: Path, before: str, build: int, after: str, code: int, output: str
+) -> None:
+    root = Path(__file__).parents[3]
+    shutil.copy(root / "deploy" / "build-route-snapshot.sh", tmp_path)
+    state = tmp_path / "state"
+    state.write_text(before)
+    fake = tmp_path / "compose.sh"
+    fake.write_text(
+        "#!/usr/bin/env sh\n"
+        f'state="{state}"\n'
+        'case "$1" in\n'
+        '  ps) [ "$(cat "$state")" = up ] && echo abc123; exit 0 ;;\n'
+        f'  exec) echo built; echo {after} > "$state"; exit {build} ;;\n'
+        "esac\n"
+        "exit 2\n"
+    )
+    fake.chmod(0o755)
+    result = subprocess.run(
+        ["sh", str(tmp_path / "build-route-snapshot.sh")],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == code, result.stderr
+    assert output in result.stdout
+
+
 def test_api_rs_routes_overlay_only_adds_the_nginx_routes_file(tmp_path: Path) -> None:
     """The routes overlay mounts deploy/nginx-api-rs.conf where nginx.conf includes it."""
     docker = shutil.which("docker")

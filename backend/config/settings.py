@@ -366,7 +366,8 @@ CELERY_BEAT_SCHEDULE = {
         "task": "bikemapy.ingestion.cleanup_crawl_response_cache",
         "schedule": 3600,
     },
-    # Cheap when no route changed; lean mode also runs it from its own timer.
+    # Cheap when no route changed. Lean mode runs it from its own timer instead
+    # (run_periodic_tasks skips it).
     "build-route-snapshot": {
         "task": "bikemapy.catalogue.build_route_snapshot",
         "schedule": 300,

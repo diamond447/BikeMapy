@@ -390,7 +390,7 @@ def test_the_snapshot_pointer_is_public_json_cached_for_a_minute(nginx: int) -> 
     assert headers["Access-Control-Allow-Origin"] == "*"
 
 
-def test_snapshot_versions_are_immutable_and_serve_ranges_to_any_origin(nginx: int) -> None:
+def test_snapshot_versions_are_cached_for_a_day_and_serve_ranges_to_any_origin(nginx: int) -> None:
     path = f"/snapshot/v/{SNAPSHOT_VERSION}/routes.pmtiles"
     status, body, headers = _raw(
         nginx, path, headers={"Range": "bytes=10-19", "Origin": "https://bikemapy.cz"}
@@ -398,7 +398,7 @@ def test_snapshot_versions_are_immutable_and_serve_ranges_to_any_origin(nginx: i
     assert status == 206 and body == SNAPSHOT_TILES[10:20]
     assert headers["Content-Range"] == f"bytes 10-19/{len(SNAPSHOT_TILES)}"
     assert headers["Content-Type"] == "application/vnd.pmtiles"
-    assert headers["Cache-Control"] == "public, max-age=31536000, immutable"
+    assert headers["Cache-Control"] == "public, max-age=86400"
     assert headers["Access-Control-Allow-Origin"] == "*"
     assert "Content-Range" in headers["Access-Control-Expose-Headers"]
     assert headers["ETag"]

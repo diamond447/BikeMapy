@@ -3,4 +3,4 @@
 40 * * * * cd /srv/bikemapy && ./deploy/compose.sh exec -T backend python backend/manage.py run_periodic_tasks >> /var/log/bikemapy-maintenance.log 2>&1
 50 3 * * * cd /srv/bikemapy && ./deploy/compose.sh exec -T backend python backend/manage.py run_periodic_tasks --with-crawl >> /var/log/bikemapy-maintenance.log 2>&1
 # The static route map; a quick check when no route changed. Skips while a backup runs.
-*/5 * * * * cd /srv/bikemapy && ./deploy/build-route-snapshot.sh >> /var/log/bikemapy-maintenance.log 2>&1
+2-59/5 * * * * cd /srv/bikemapy && ./deploy/build-route-snapshot.sh >> /var/log/bikemapy-maintenance.log 2>&1

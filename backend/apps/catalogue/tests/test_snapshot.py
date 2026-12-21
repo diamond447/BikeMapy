@@ -1,11 +1,13 @@
 import gzip
 import json
+import stat
 import struct
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 import pytest
+from django.contrib.gis.geos import GEOSGeometry
 from django.core.management import call_command
 from django.db import connection
 from pmtiles.reader import MmapSource, Reader
@@ -16,6 +18,7 @@ from apps.catalogue.models import (
     ForumThread,
     ProcessingStatus,
     Route,
+    RouteBrowseGeometry,
     RouteLifecycle,
 )
 from apps.catalogue.services import approve_version, record_route_version, register_source
@@ -157,6 +160,57 @@ def test_snapshot_holds_every_public_line_with_its_route_index(tmp_path: Path) -
     current = json.loads((tmp_path / "current.json").read_text())
     assert current["routes"] == 2 and current["max_zoom"] == 14
     assert current["tiles"] == f"v/{result.version}/routes.pmtiles"
+
+
+def test_tiles_take_the_browse_line_of_their_zoom_like_the_viewport_api(
+    tmp_path: Path,
+) -> None:
+    """Below the lowest browse zoom (and without browse lines) the simplified line."""
+
+    route = _route("moved", BRNO)
+    assert route.current_approved_version is not None
+    # One browse line, elsewhere, tells which line a tile took.
+    RouteBrowseGeometry.objects.filter(version=route.current_approved_version).delete()
+    RouteBrowseGeometry.objects.create(
+        version=route.current_approved_version,
+        zoom=10,
+        geometry=GEOSGeometry(json.dumps({"type": "LineString", "coordinates": PRAGUE})),
+        tolerance_m=Decimal("1"),
+    )
+
+    snapshot.build_route_snapshot(root=tmp_path)
+
+    # z5 serves browse zoom 6: none stored, so the simplified line (Brno).
+    z5 = _tile(tmp_path, 5, 17, 10)
+    assert z5 is not None and _feature_ids(z5) == [1]
+    # z10 and closer serve the z10 line (Prague), not the simplified one.
+    assert _tile(tmp_path, 10, 559, 350) is None
+    z10 = _tile(tmp_path, 10, 553, 346)
+    assert z10 is not None and _feature_ids(z10) == [1]
+    z14 = _tile(tmp_path, 14, 8947, 5613)
+    assert z14 is None
+    # The header box is that of the closest lines, for clients that clip to it.
+    current = json.loads((tmp_path / "current.json").read_text())
+    with (tmp_path / current["tiles"]).open("rb") as handle:
+        header = Reader(MmapSource(handle)).header()
+    assert abs(header["min_lon_e7"] - 144_200_000) <= 1
+    assert abs(header["max_lon_e7"] - 144_300_000) <= 1
+    # Readable by nginx, which runs as another user.
+    version_dir = tmp_path / "v" / current["version"]
+    assert stat.S_IMODE(version_dir.stat().st_mode) == 0o755
+    for path in (*version_dir.iterdir(), tmp_path / "current.json"):
+        assert stat.S_IMODE(path.stat().st_mode) == 0o644, path
+
+
+def test_a_damaged_current_version_is_rebuilt(tmp_path: Path) -> None:
+    _route("brno", BRNO)
+    first = snapshot.build_route_snapshot(root=tmp_path)
+    (tmp_path / "v" / first.version / "ids.json").write_bytes(b"")
+
+    again = snapshot.build_route_snapshot(root=tmp_path)
+
+    assert again.built and again.version == first.version
+    assert _ids(tmp_path) != []
 
 
 def test_unchanged_catalogue_keeps_the_snapshot_and_a_change_makes_a_new_one(
