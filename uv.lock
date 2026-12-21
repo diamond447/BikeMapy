@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = "==3.13.*"
 
 [[package]]
@@ -128,6 +128,7 @@ dependencies = [
     { name = "httpx" },
     { name = "lxml" },
     { name = "mapy-gpx-exporter", extra = ["frpc"] },
+    { name = "pmtiles" },
     { name = "psycopg", extra = ["binary"] },
     { name = "sentry-sdk", extra = ["django"] },
     { name = "whitenoise" },
@@ -160,6 +161,7 @@ requires-dist = [
     { name = "lxml", specifier = ">=6.1,<7" },
     { name = "mapy-gpx-exporter", extras = ["frpc"], specifier = ">=0.2.4,<0.3" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.15,<3" },
+    { name = "pmtiles", specifier = ">=3.8,<4" },
     { name = "pre-commit", marker = "extra == 'dev'", specifier = ">=4.2,<5" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.2,<4" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.3,<10" },
@@ -848,6 +850,15 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/f9/e2/3e91f31a7d2b083fe6ef3fa267035b518369d9511ffab804f839851d2779/pluggy-1.6.0.tar.gz", hash = "sha256:7dcc130b76258d33b90f61b658791dede3486c3e6bfb003ee5c9bfb396dd22f3", size = 69412, upload-time = "2025-05-15T12:30:07.975Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/54/20/4d324d65cc6d9205fabedc306948156824eb9f0ee1633355a8f7ec5c66bf/pluggy-1.6.0-py3-none-any.whl", hash = "sha256:e920276dd6813095e9377c0bc5566d94c932c33b27a3e3945d8389c374dd4746", size = 20538, upload-time = "2025-05-15T12:30:06.134Z" },
+]
+
+[[package]]
+name = "pmtiles"
+version = "3.8.2"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/c6/01/7e64b30a801478686bebf0dd2ddcdb74b5314d6aef064979d4cd08b35477/pmtiles-3.8.2.tar.gz", hash = "sha256:0adce945de29ede94c551bb6498db20624759faba6cb4bfb3efbfc4dc66fdfce", size = 14982, upload-time = "2026-12-11T22:09:18.081Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/8e/c6/19d630bb87b04eca4bfb51481b0ffd07f848a7ca7494a6b8fa9afa0ea845/pmtiles-3.8.2-py3-none-any.whl", hash = "sha256:32248f65ac1bb19f1e03ed196b82aec3c296f29af04824a9158ab2479ebb59d7", size = 17092, upload-time = "2026-12-11T22:09:16.965Z" },
 ]
 
 [[package]]

@@ -13,6 +13,9 @@ from apps.accounts.admin import PERIODIC_TASKS_LAST_RUN_KEY
 from config.celery import app
 
 CRAWL_TASK = "bikemapy.ingestion.incremental_bikeforum_crawl"
+# Lean deployments run this every few minutes from its own timer
+# (deploy/build-route-snapshot.sh), so a failure there doesn't fail this run too.
+OWN_TIMER_TASKS = frozenset({"bikemapy.catalogue.build_route_snapshot"})
 
 
 class Command(BaseCommand):
@@ -33,7 +36,7 @@ class Command(BaseCommand):
             self.stdout.write(f"{CRAWL_TASK}: skipped (CRAWLER_ENABLED=false)")
         for entry in settings.CELERY_BEAT_SCHEDULE.values():
             name = entry["task"]
-            if name == CRAWL_TASK and not crawl:
+            if (name == CRAWL_TASK and not crawl) or name in OWN_TIMER_TASKS:
                 continue
             result = app.tasks[name].apply()
             if result.failed():

@@ -95,6 +95,52 @@ descriptions and variants change without advancing an epoch. After a bulk
 import, run `manage.py rebuild_spatial_products`; it also refreshes the
 planner statistics.
 
+### Route snapshot
+
+The map's route lines also come as a static file, so that panning the map
+sends no API requests. `manage.py build_route_snapshot` (Celery beat every five
+minutes; `deploy/build-route-snapshot.sh` in lean mode) writes vector tiles of
+every public route, zooms 0–14, into one PMTiles file. Each zoom uses the same
+stored browse line as the viewport API. The command first compares a
+fingerprint of the public routes, their approved versions and the times their
+lines were generated, and does nothing when nothing changed. A full build of
+about 1,900 routes takes about 35 seconds and makes an 11 MB file; a view of the
+whole country at zoom 8 loads about 150 KB of tiles, against 430 KB (brotli)
+from the viewport API.
+
+`ROUTE_SNAPSHOT_DIR` (the `route_snapshot` volume, `/app/snapshot`) holds
+`current.json` and version directories `v/<hash>/` that never change, with
+`routes.pmtiles` and `ids.json`. A tile feature has no properties except
+distance `d` and ascent `a` in metres; its id is its route's place in
+`ids.json`, counted from 1. Nginx serves the directory at `/snapshot/`:
+`current.json` for 60 seconds, version files for a day (so a removed route
+leaves caches within the removal policy's 24 hours), with Range requests and
+`Access-Control-Allow-Origin: *`. The three newest versions stay on disk for
+pages that loaded an older `current.json`; a page that asks for a pruned one
+falls back to the viewport API.
+
+The tiles take the same stored lines as the viewport API: the closest browse
+zoom at or below the tile's zoom, else the version's simplified line (the API
+leaves out a route without browse lines). MapLibre draws a fractional zoom from
+the tiles below it, so between x.5 and x+1 the snapshot can draw a coarser line
+than the API, which rounds the zoom. A line shorter than a pixel drops out of a
+tile, so very short routes (under 400 m at zoom 7, mostly two-point tracks)
+are missing at low zooms, where the API draws a dot; the default 5 km minimum
+hides them anyway. `SPATIAL_ROUTE_LINES_MIN_ZOOM` does not apply: the snapshot
+has lines at every zoom.
+
+The frontend loads `current.json` and `ids.json`, checks `current.json` again
+every ten minutes (new ids only for a new version), and draws the routes
+from the tiles while the filters are empty or only set distance and ascent
+ranges. It applies those ranges itself, and like the API it leaves out routes
+without a value. Search, author, year, category or an open thread switch the map
+back to the viewport API, and so does any failure of the snapshot: a missing
+pointer, a bad path or a tile that fails to load. The list and the thread
+groups always come from the API. The map waits up to 1.5 seconds for the
+snapshot before it asks the API, and keeps the lines it has until the new ones
+are drawn, in both directions. `VITE_ROUTE_SNAPSHOT=false` keeps the map on the
+API.
+
 ## Administration and reports
 
 `/admin/` is limited to the GitHub accounts whose numeric IDs are listed in

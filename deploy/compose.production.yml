@@ -25,6 +25,9 @@ services:
     mem_limit: ${BACKEND_MEM_LIMIT:-768m}
     volumes:
       - gpx_data:/app/storage
+      # The static route map (manage.py build_route_snapshot); outside gpx_data, so
+      # backups leave out what the database rebuilds.
+      - route_snapshot:/app/snapshot
     # No fixed address: `run --rm` starts more containers from this service.
     networks:
       default: {}
@@ -67,6 +70,7 @@ services:
     mem_limit: ${WORKER_MEM_LIMIT:-768m}
     volumes:
       - gpx_data:/app/storage
+      - route_snapshot:/app/snapshot
     depends_on:
       db:
         condition: service_healthy
@@ -149,6 +153,7 @@ services:
       - ./proxy_params:/etc/nginx/proxy_params:ro
       - ./nginx-json-entrypoint.sh:/usr/local/bin/nginx-json-entrypoint.sh:ro
       - gpx_data:/app/storage:ro
+      - route_snapshot:/app/snapshot:ro
     networks:
       proxy:
         ipv4_address: 172.30.0.2
@@ -160,6 +165,7 @@ services:
 
 volumes:
   gpx_data:
+  route_snapshot:
   postgres_data:
   redis_data:
 

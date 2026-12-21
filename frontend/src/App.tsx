@@ -33,6 +33,7 @@ import {
   writeUrl,
 } from './discovery/state'
 import type { Filters, ViewState } from './discovery/types'
+import { useRouteSnapshot } from './discovery/routeSnapshot'
 
 export { geometryBounds, geometryCoordinates } from './discovery/geometry'
 export { categoriesEnabled, normalizeFilters, parseState, writeUrl } from './discovery/state'
@@ -137,7 +138,17 @@ function App() {
     copy,
     openThread === null,
   )
-  const viewport = useViewport(view, filters, mapReady, retryToken, copy, openThread?.id ?? null)
+  const routeSnapshot = useRouteSnapshot()
+  const viewport = useViewport(
+    view,
+    filters,
+    // Wait briefly for the snapshot, so its first view sends no viewport request.
+    mapReady && routeSnapshot.settled,
+    retryToken,
+    copy,
+    openThread?.id ?? null,
+    routeSnapshot.snapshot !== null,
+  )
   const selectedState = useSelectedRoute(
     selectedId,
     retryToken,
@@ -284,6 +295,10 @@ function App() {
     mapNode,
     view,
     mapData: viewport.data,
+    snapshot: routeSnapshot.snapshot,
+    snapshotFilter: viewport.snapshotFilter,
+    routesLoading: viewport.loading,
+    onSnapshotError: routeSnapshot.fail,
     selected,
     selectedId,
     hoveredRouteId,
@@ -432,8 +447,8 @@ function App() {
         error={viewport.error}
         zoomedOut={viewport.zoomedOut}
         mapError={mapStage.mapError}
-        mapMode={viewport.data?.mode}
-        routeCount={viewport.data?.routes.length ?? 0}
+        mapMode={viewport.snapshotFilter ? 'routes' : viewport.data?.mode}
+        routeCount={mapStage.snapshotRouteCount ?? viewport.data?.routes.length ?? 0}
         showRouteCount={!viewportOnly}
         onRetryMap={() => setMapRetry((current) => current + 1)}
         onRetryData={retry}
@@ -459,7 +474,7 @@ function App() {
             selectedId,
             hoveredRouteId,
             viewportOnly,
-            viewportMode: viewport.data?.mode,
+            viewportMode: viewport.snapshotFilter ? 'routes' : viewport.data?.mode,
           }}
           ui={{
             categoriesEnabled: categoriesEnabledForBuild,

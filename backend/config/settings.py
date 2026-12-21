@@ -366,6 +366,12 @@ CELERY_BEAT_SCHEDULE = {
         "task": "bikemapy.ingestion.cleanup_crawl_response_cache",
         "schedule": 3600,
     },
+    # Cheap when no route changed. Lean mode runs it from its own timer instead
+    # (run_periodic_tasks skips it).
+    "build-route-snapshot": {
+        "task": "bikemapy.catalogue.build_route_snapshot",
+        "schedule": 300,
+    },
 }
 
 # False freezes the catalogue: no scheduled incremental crawl, and /health/crawler/
@@ -504,3 +510,10 @@ SPATIAL_MAX_HEATMAP_CANDIDATE_CELLS = int(
 SPATIAL_MAX_VIEWPORT_WIDTH_DEGREES = float(os.getenv("SPATIAL_MAX_VIEWPORT_WIDTH_DEGREES", "90"))
 SPATIAL_MAX_VIEWPORT_HEIGHT_DEGREES = float(os.getenv("SPATIAL_MAX_VIEWPORT_HEIGHT_DEGREES", "90"))
 SPATIAL_QUERY_CACHE_TTL = int(os.getenv("SPATIAL_QUERY_CACHE_TTL", "60"))
+# The static route map (apps.catalogue.snapshot): nginx serves this directory at
+# /snapshot/; in production it is the route_snapshot volume (/app/snapshot).
+ROUTE_SNAPSHOT_DIR = Path(os.getenv("ROUTE_SNAPSHOT_DIR", str(BASE_DIR / "snapshot")))
+# Tiles up to this zoom; closer views scale the last ones up.
+ROUTE_SNAPSHOT_MAX_ZOOM = int(os.getenv("ROUTE_SNAPSHOT_MAX_ZOOM", "14"))
+# Versions kept on disk, the current one included, for pages that loaded an older one.
+ROUTE_SNAPSHOT_KEEP = int(os.getenv("ROUTE_SNAPSHOT_KEEP", "3"))

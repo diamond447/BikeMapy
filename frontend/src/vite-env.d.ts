@@ -7,4 +7,6 @@ interface ImportMetaEnv {
   /** Set to false for read-only Cloudflare pull-request previews. */
   readonly VITE_ENABLE_REPORTS?: string
   readonly VITE_TURNSTILE_SITE_KEY?: string
+  /** Set to false to draw the map from the viewport API instead of the route snapshot. */
+  readonly VITE_ROUTE_SNAPSHOT?: string
 }

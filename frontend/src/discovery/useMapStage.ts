@@ -1,8 +1,20 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react'
-import type { GeoJSONSource, Map as MapLibreMap } from 'maplibre-gl'
+import type {
+  ExpressionSpecification,
+  GeoJSONSource,
+  LineLayerSpecification,
+  Map as MapLibreMap,
+} from 'maplibre-gl'
 import { MAP_PROVIDER } from '../mapProvider'
 import { loadMapLibre } from '../mapLibreLoader'
 import { setMapLibreWorker } from '../maplibreWorker'
+import { registerSnapshotProtocol } from '../snapshotProtocol'
+import {
+  SNAPSHOT_LAYER,
+  SNAPSHOT_SOURCE,
+  snapshotRouteId,
+  type RouteSnapshot,
+} from './routeSnapshot'
 import { geometryBounds, pointAlong, routeEnds } from './geometry'
 import type { Geometry, ViewState, SpatialRoute, ViewportResponse } from './types'
 import type { Copy } from '../i18n/types'
@@ -16,6 +28,71 @@ const SELECTED_SOURCE = 'selected-route'
 const ENDS_SOURCE = 'selected-route-ends'
 const CURSOR_SOURCE = 'profile-cursor'
 const SELECTED_RED = '#d34d32'
+// The snapshot's lines look like the viewport API's and sit at the same depth.
+const SNAPSHOT_LAYERS = ['snapshot-routes-halo', 'snapshot-routes', 'snapshot-hovered'] as const
+const ROUTE_LAYERS = ['browse-routes', 'snapshot-routes']
+
+type MapLibreModule = typeof import('maplibre-gl')
+
+// Every route is a solid line with a light casing that keeps neighbours apart.
+// Widest with the whole country in view, where a thin line would vanish; thinner
+// further out, so a continent of routes does not merge into one smudge, and
+// thinner zoomed in, where the base map needs the room.
+const ROUTE_HALO_PAINT: LineLayerSpecification['paint'] = {
+  'line-color': '#fff8e6',
+  'line-width': [
+    'interpolate',
+    ['linear'],
+    ['zoom'],
+    3,
+    3,
+    4,
+    4,
+    5,
+    5.5,
+    6.5,
+    7,
+    8,
+    6.5,
+    11,
+    5,
+    14,
+    6,
+  ],
+  'line-opacity': 0.9,
+}
+const ROUTE_LINE_PAINT: LineLayerSpecification['paint'] = {
+  // Dark blue stands out on the green and beige OSM map and stays apart
+  // from the red selected route and the yellow hover.
+  'line-color': '#1f3a93',
+  'line-width': [
+    'interpolate',
+    ['linear'],
+    ['zoom'],
+    3,
+    1.5,
+    4,
+    2.1,
+    5,
+    3.1,
+    6.5,
+    4.3,
+    8,
+    4,
+    11,
+    2.8,
+    14,
+    3.6,
+  ],
+  'line-opacity': 0.95,
+}
+const HOVER_PAINT: LineLayerSpecification['paint'] = {
+  'line-color': '#e4d866',
+  // Wider than any route line at every zoom, so the hover always shows.
+  'line-width': ['interpolate', ['linear'], ['zoom'], 3, 4, 5, 5.5, 6.5, 7, 8, 6.5, 11, 5.5, 14, 7],
+  'line-opacity': 0.9,
+}
+const ROUTE_LAYOUT: LineLayerSpecification['layout'] = { 'line-join': 'round', 'line-cap': 'round' }
 
 /** Draws a small icon for the map; returns null where canvas is unavailable (tests). */
 function drawIcon(size: number, draw: (context: CanvasRenderingContext2D) => void) {
@@ -92,6 +169,14 @@ type MapStageOptions = {
   mapNode: RefObject<HTMLDivElement | null>
   view: ViewState
   mapData: ViewportResponse | null
+  /** The static route map, once loaded; its source stays while filters hide it. */
+  snapshot: RouteSnapshot | null
+  /** Draw the routes from the snapshot, filtered by this, instead of mapData. */
+  snapshotFilter: ExpressionSpecification | null
+  /** The viewport API is loading the routes the map shows next. */
+  routesLoading: boolean
+  /** The snapshot's tiles failed: the caller goes back to the viewport API. */
+  onSnapshotError: () => void
   selected: SpatialRoute | null
   selectedId: string | null
   hoveredRouteId: string | null
@@ -111,6 +196,10 @@ export function useMapStage({
   mapNode,
   view,
   mapData,
+  snapshot,
+  snapshotFilter,
+  routesLoading,
+  onSnapshotError,
   selected,
   selectedId,
   hoveredRouteId,
@@ -126,13 +215,22 @@ export function useMapStage({
   const [mapReady, setMapReady] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const mapRef = useRef<MapLibreMap | null>(null)
+  const mapLibreRef = useRef<MapLibreModule | null>(null)
   const cameraSyncRef = useRef(false)
   const copyRef = useRef(copy)
   const viewRef = useRef(view)
+  const snapshotRef = useRef(snapshot)
+  const onSnapshotErrorRef = useRef(onSnapshotError)
+  const [snapshotShown, setSnapshotShown] = useState(false)
+  const [snapshotRouteCount, setSnapshotRouteCount] = useState(0)
+  // The snapshot's lines in view have loaded since its layers were last shown.
+  const [snapshotDrawn, setSnapshotDrawn] = useState(false)
   useEffect(() => {
     copyRef.current = copy
     viewRef.current = view
-  }, [copy, view])
+    snapshotRef.current = snapshot
+    onSnapshotErrorRef.current = onSnapshotError
+  }, [copy, onSnapshotError, snapshot, view])
 
   const jumpTo = useCallback((nextView: ViewState) => {
     const map = mapRef.current
@@ -162,6 +260,7 @@ export function useMapStage({
         if (disposed || !mapNode.current) return
         if (disposed || !mapNode.current) return
         setMapLibreWorker(maplibregl.setWorkerUrl)
+        mapLibreRef.current = maplibregl
         let mapInstance: MapLibreMap
         try {
           mapInstance = new maplibregl.Map({
@@ -219,97 +318,26 @@ export function useMapStage({
             type: 'geojson',
             data: { type: 'FeatureCollection', features: [] },
           })
-          // Every route is a solid line with a light casing that keeps neighbours apart.
-          // Widest with the whole country in view, where a thin line would vanish; thinner
-          // further out, so a continent of routes does not merge into one smudge, and
-          // thinner zoomed in, where the base map needs the room.
           mapInstance.addLayer({
             id: 'browse-routes-halo',
             type: 'line',
             source: ROUTE_SOURCE,
-            layout: { 'line-join': 'round', 'line-cap': 'round' },
-            paint: {
-              'line-color': '#fff8e6',
-              'line-width': [
-                'interpolate',
-                ['linear'],
-                ['zoom'],
-                3,
-                3,
-                4,
-                4,
-                5,
-                5.5,
-                6.5,
-                7,
-                8,
-                6.5,
-                11,
-                5,
-                14,
-                6,
-              ],
-              'line-opacity': 0.9,
-            },
+            layout: ROUTE_LAYOUT,
+            paint: ROUTE_HALO_PAINT,
           })
           mapInstance.addLayer({
             id: 'browse-routes',
             type: 'line',
             source: ROUTE_SOURCE,
-            layout: { 'line-join': 'round', 'line-cap': 'round' },
-            paint: {
-              // Dark blue stands out on the green and beige OSM map and stays apart
-              // from the red selected route and the yellow hover.
-              'line-color': '#1f3a93',
-              'line-width': [
-                'interpolate',
-                ['linear'],
-                ['zoom'],
-                3,
-                1.5,
-                4,
-                2.1,
-                5,
-                3.1,
-                6.5,
-                4.3,
-                8,
-                4,
-                11,
-                2.8,
-                14,
-                3.6,
-              ],
-              'line-opacity': 0.95,
-            },
+            layout: ROUTE_LAYOUT,
+            paint: ROUTE_LINE_PAINT,
           })
           mapInstance.addLayer({
             id: 'hovered-route',
             type: 'line',
             source: ROUTE_SOURCE,
             filter: ['==', ['get', 'routeId'], ''],
-            paint: {
-              'line-color': '#e4d866',
-              // Wider than any route line at every zoom, so the hover always shows.
-              'line-width': [
-                'interpolate',
-                ['linear'],
-                ['zoom'],
-                3,
-                4,
-                5,
-                5.5,
-                6.5,
-                7,
-                8,
-                6.5,
-                11,
-                5.5,
-                14,
-                7,
-              ],
-              'line-opacity': 0.9,
-            },
+            paint: HOVER_PAINT,
           })
           mapInstance.addSource(SELECTED_SOURCE, {
             type: 'geojson',
@@ -398,6 +426,11 @@ export function useMapStage({
           onReady(true)
         })
         mapInstance.on('error', (event) => {
+          // A failing snapshot hands the routes back to the viewport API.
+          if ((event as { sourceId?: string }).sourceId === SNAPSHOT_SOURCE) {
+            onSnapshotErrorRef.current()
+            return
+          }
           if (event.error) setError(copyRef.current.mapTilesError)
         })
         const syncView = () => {
@@ -432,12 +465,24 @@ export function useMapStage({
               [point.x - radius, point.y - radius],
               [point.x + radius, point.y + radius],
             ],
-            { layers: ['browse-routes'] },
+            { layers: ROUTE_LAYERS.filter((layer) => mapInstance.getLayer(layer)) },
           )
-        const routeIds = (features: { properties?: { routeId?: unknown } | null }[]) =>
-          [...new Set(features.map((feature) => String(feature.properties?.routeId ?? '')))].filter(
-            Boolean,
-          )
+        const routeIds = (
+          features: {
+            id?: unknown
+            source?: string
+            properties?: { routeId?: unknown } | null
+          }[],
+        ) =>
+          [
+            ...new Set(
+              features.map((feature) =>
+                feature.source === SNAPSHOT_SOURCE && snapshotRef.current
+                  ? (snapshotRouteId(snapshotRef.current, feature.id) ?? '')
+                  : String(feature.properties?.routeId ?? ''),
+              ),
+            ),
+          ].filter(Boolean)
         mapInstance.on('click', (event) => {
           if (!mapInstance.getLayer('browse-routes')) return
           const coarse = (event.originalEvent as PointerEvent | undefined)?.pointerType === 'touch'
@@ -479,8 +524,15 @@ export function useMapStage({
 
   useEffect(() => {
     const map = mapRef.current
-    if (!map || !mapReady || !mapData) return
-    const data = mapData
+    if (!map || !mapReady) return
+    // The snapshot draws the routes: clear what an earlier filtered view left, once
+    // the snapshot's lines are on the map (until then the old lines stay).
+    const data: ViewportResponse | null =
+      mapData ??
+      (snapshotFilter && snapshotDrawn
+        ? { mode: 'routes', zoom: 0, cells: [], routes: [], truncated: false }
+        : null)
+    if (!data) return
     const heatSource = map.getSource(HEAT_SOURCE) as GeoJSONSource | undefined
     const routeSource = map.getSource(ROUTE_SOURCE) as GeoJSONSource | undefined
     const routeFeatures = data.routes.filter((route) => route.geometry)
@@ -525,7 +577,95 @@ export function useMapStage({
       map.setFilter('hovered-route', ['==', ['get', 'routeId'], hoveredRouteId ?? ''])
     // mapNode is a stable DOM ref owned by the composition layer.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hoveredRouteId, mapData, mapReady, selectedId])
+  }, [hoveredRouteId, mapData, mapReady, selectedId, snapshotDrawn, snapshotFilter])
+
+  // The snapshot's source and layers, added once it loads, under the hover and the
+  // selected route. Filters only hide them (a hidden layer drops its tiles, which
+  // come back from the HTTP cache when it shows again).
+  useEffect(() => {
+    const map = mapRef.current
+    const maplibregl = mapLibreRef.current
+    const mapElement = mapNode.current
+    if (!map || !mapReady || !snapshot || !maplibregl) return
+    let cancelled = false
+    const countRoutes = () => {
+      if (!map.getLayer('snapshot-routes')) return
+      const features = map.queryRenderedFeatures({ layers: ['snapshot-routes'] })
+      setSnapshotRouteCount(new Set(features.map((feature) => feature.id)).size)
+    }
+    registerSnapshotProtocol(maplibregl)
+      .then(() => {
+        if (cancelled) return
+        map.addSource(SNAPSHOT_SOURCE, { type: 'vector', url: `pmtiles://${snapshot.tilesUrl}` })
+        const layer = {
+          type: 'line',
+          source: SNAPSHOT_SOURCE,
+          'source-layer': SNAPSHOT_LAYER,
+        } as const
+        map.addLayer(
+          { ...layer, id: 'snapshot-routes-halo', layout: ROUTE_LAYOUT, paint: ROUTE_HALO_PAINT },
+          'hovered-route',
+        )
+        map.addLayer(
+          { ...layer, id: 'snapshot-routes', layout: ROUTE_LAYOUT, paint: ROUTE_LINE_PAINT },
+          'hovered-route',
+        )
+        map.addLayer(
+          { ...layer, id: 'snapshot-hovered', filter: ['==', ['id'], -1], paint: HOVER_PAINT },
+          'selected-route-halo',
+        )
+        map.on('idle', countRoutes)
+        mapElement?.setAttribute('data-map-snapshot', snapshot.version)
+        setSnapshotShown(true)
+      })
+      .catch(() => {
+        if (!cancelled) onSnapshotErrorRef.current()
+      })
+    return () => {
+      cancelled = true
+      setSnapshotShown(false)
+      mapElement?.removeAttribute('data-map-snapshot')
+      // The map itself may be gone already (a retry or unmount removes it).
+      if (mapRef.current !== map) return
+      map.off('idle', countRoutes)
+      for (const layer of SNAPSHOT_LAYERS) if (map.getLayer(layer)) map.removeLayer(layer)
+      if (map.getSource(SNAPSHOT_SOURCE)) map.removeSource(SNAPSHOT_SOURCE)
+    }
+    // mapNode is a stable DOM ref owned by the composition layer.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mapReady, snapshot])
+
+  // Switching to the API keeps the snapshot's lines until the API's arrive, as a
+  // filter change keeps the old API lines.
+  const snapshotVisible =
+    snapshotShown && (snapshotFilter !== null || (routesLoading && mapData === null))
+  useEffect(() => {
+    const map = mapRef.current
+    if (!map || !snapshotShown) return
+    for (const layer of SNAPSHOT_LAYERS)
+      if (map.getLayer(layer))
+        map.setLayoutProperty(layer, 'visibility', snapshotVisible ? 'visible' : 'none')
+    setSnapshotDrawn(false)
+    if (!snapshotVisible) return
+    const drawn = () => setSnapshotDrawn(true)
+    map.once('idle', drawn)
+    return () => {
+      map.off('idle', drawn)
+    }
+  }, [snapshotShown, snapshotVisible])
+  useEffect(() => {
+    const map = mapRef.current
+    if (!map || !snapshotShown) return
+    if (!snapshotFilter || typeof map.setFilter !== 'function') return
+    map.setFilter('snapshot-routes-halo', snapshotFilter)
+    map.setFilter('snapshot-routes', snapshotFilter)
+    // A route the filters hide shows no hover, as with the API's lines.
+    map.setFilter('snapshot-hovered', [
+      'all',
+      snapshotFilter,
+      ['==', ['id'], (hoveredRouteId && snapshot?.featureIds.get(hoveredRouteId)) || -1],
+    ])
+  }, [hoveredRouteId, snapshot, snapshotFilter, snapshotShown])
   useEffect(() => {
     const map = mapRef.current
     if (!map || !mapReady) return
@@ -641,5 +781,12 @@ export function useMapStage({
     [mobileSheetHeight],
   )
 
-  return { mapRef, mapError: error, jumpTo, fitArea }
+  return {
+    mapRef,
+    mapError: error,
+    jumpTo,
+    fitArea,
+    /** Routes the snapshot draws in the view, counted when the map settles. */
+    snapshotRouteCount: snapshotFilter && snapshotShown ? snapshotRouteCount : null,
+  }
 }
