@@ -7,7 +7,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from django.contrib.gis.geos import GEOSGeometry
 from django.core.management import call_command
 from django.db import connection
 from pmtiles.reader import MmapSource, Reader
@@ -174,7 +173,7 @@ def test_tiles_take_the_browse_line_of_their_zoom_like_the_viewport_api(
     RouteBrowseGeometry.objects.create(
         version=route.current_approved_version,
         zoom=10,
-        geometry=GEOSGeometry(json.dumps({"type": "LineString", "coordinates": PRAGUE})),
+        geometry=json.dumps({"type": "LineString", "coordinates": PRAGUE}),
         tolerance_m=Decimal("1"),
     )
 
