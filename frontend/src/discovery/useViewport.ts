@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 
 import { apiClient } from '../api/client'
 import type { Filters, ViewState, ViewportResponse } from './types'
+import { snapshotFilter } from './routeSnapshot'
 import { useDebouncedFilters } from './useDebouncedFilters'
 import { isZoomedOutTooFar, snapToTileGrid } from './viewportGrid'
 
@@ -15,6 +16,8 @@ export function useViewport(
   copy: ViewportCopy,
   /** An open forum thread: the map shows only its routes. */
   thread: number | null = null,
+  /** The route snapshot is loaded: it draws the map, without requests, where it can. */
+  snapshotAvailable = false,
 ) {
   const [state, setState] = useState<{
     data: ViewportResponse | null
@@ -27,6 +30,12 @@ export function useViewport(
   const requestControllerRef = useRef<AbortController | null>(null)
   const mountedRef = useRef(true)
   const debouncedFilters = useDebouncedFilters(filters)
+  // The same settled filters decide both, so no request for other filters slips out.
+  const mapFilter = useMemo(
+    () => (snapshotAvailable && thread === null ? snapshotFilter(debouncedFilters.filters) : null),
+    [debouncedFilters.filters, snapshotAvailable, thread],
+  )
+  const snapshot = mapFilter !== null
   const previousFiltersRef = useRef(filters)
   useEffect(() => {
     mountedRef.current = true
@@ -45,13 +54,21 @@ export function useViewport(
     requestControllerRef.current = null
   }, [filters])
   useEffect(() => {
+    if (snapshot) {
+      requestIdRef.current += 1
+      requestControllerRef.current?.abort()
+      requestControllerRef.current = null
+      // The snapshot covers every zoom; nothing to load or refuse here.
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setState({ data: null, loading: false, error: null, zoomedOut: false })
+      return
+    }
     if (!ready) return
     if (isZoomedOutTooFar(view.bounds)) {
       requestIdRef.current += 1
       requestControllerRef.current?.abort()
       requestControllerRef.current = null
       // The API would refuse this view; say so instead of failing a request.
-      // eslint-disable-next-line react-hooks/set-state-in-effect
       setState({ data: null, loading: false, error: null, zoomedOut: true })
       return
     }
@@ -115,11 +132,13 @@ export function useViewport(
     debouncedFilters.revision,
     ready,
     retryToken,
+    snapshot,
     thread,
     view.bounds,
     view.latitude,
     view.longitude,
     view.zoom,
   ])
-  return state
+  /** snapshotFilter: the snapshot draws the map, filtered by this; null: the API does. */
+  return { ...state, snapshotFilter: mapFilter }
 }

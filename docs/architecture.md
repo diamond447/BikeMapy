@@ -95,6 +95,37 @@ descriptions and variants change without advancing an epoch. After a bulk
 import, run `manage.py rebuild_spatial_products`; it also refreshes the
 planner statistics.
 
+### Route snapshot
+
+The map's route lines also come as a static file, so that panning the map
+sends no API requests. `manage.py build_route_snapshot` (Celery beat every five
+minutes; `deploy/build-route-snapshot.sh` in lean mode) writes vector tiles of
+every public route, zooms 0–14, into one PMTiles file. Each zoom uses the same
+stored browse line as the viewport API. The command first compares a
+fingerprint of the public routes, their approved versions and the times their
+lines were generated, and does nothing when nothing changed. A full build of
+about 1,900 routes takes about 35 seconds and makes an 11 MB file; a view of the
+whole country at zoom 8 loads about 150 KB of tiles, against 430 KB (brotli)
+from the viewport API.
+
+`ROUTE_SNAPSHOT_DIR` (the `route_snapshot` volume, `/app/snapshot`) holds
+`current.json` and immutable version directories `v/<hash>/` with
+`routes.pmtiles` and `ids.json`. A tile feature has no properties except
+distance `d` and ascent `a` in metres; its id is its route's place in
+`ids.json`, counted from 1. Nginx serves the directory at `/snapshot/`:
+`current.json` for 60 seconds, version files for a year (`immutable`), with
+Range requests and `Access-Control-Allow-Origin: *`. The three newest versions
+stay on disk for pages that loaded an older `current.json`.
+
+The frontend loads `current.json` and `ids.json` once and draws the routes
+from the tiles while the filters are empty or only set distance and ascent
+ranges. It applies those ranges itself, and like the API it leaves out routes
+without a value. Search, author, year, category or an open thread switch the map
+back to the viewport API, and so does any failure of the snapshot: a missing
+pointer, a bad path or a tile that fails to load. The list and the thread
+groups always come from the API. `VITE_ROUTE_SNAPSHOT=false` keeps the map on
+the API.
+
 ## Administration and reports
 
 `/admin/` is limited to the GitHub accounts whose numeric IDs are listed in

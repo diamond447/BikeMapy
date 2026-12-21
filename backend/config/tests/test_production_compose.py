@@ -2,6 +2,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any, cast
 
@@ -389,6 +390,34 @@ def test_production_compose_pins_third_party_images_and_bounds_memory() -> None:
         image = service["image"]
         assert image.startswith("${BIKEMAPY_BACKEND_IMAGE:?") or "@sha256:" in image, name
         assert service.get("mem_limit"), name
+
+
+def test_the_route_snapshot_volume_is_written_by_django_and_read_by_nginx() -> None:
+    """Outside gpx_data, so backups (which archive that volume) leave it out."""
+
+    root = Path(__file__).parents[3]
+    compose = yaml.safe_load((root / "deploy" / "compose.production.yml").read_text())
+    services = compose["services"]
+    assert "route_snapshot" in compose["volumes"]
+    # BASE_DIR is /app in the image, so the default directory is the volume.
+    default = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from config import settings; "
+            "print(settings.ROUTE_SNAPSHOT_DIR.relative_to(settings.BASE_DIR))",
+        ],
+        env={key: value for key, value in os.environ.items() if key != "ROUTE_SNAPSHOT_DIR"}
+        | {"PYTHONPATH": str(root / "backend")},
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert default.stdout.strip() == "snapshot"
+    for name in ("backend", "worker"):
+        assert "route_snapshot:/app/snapshot" in services[name]["volumes"], name
+    assert "route_snapshot:/app/snapshot:ro" in services["proxy"]["volumes"]
+    assert "alias /app/snapshot/" in (root / "deploy" / "nginx.conf").read_text()
 
 
 def test_api_rs_routes_overlay_only_adds_the_nginx_routes_file(tmp_path: Path) -> None:

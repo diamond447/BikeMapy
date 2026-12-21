@@ -29,6 +29,8 @@ DEPLOY = Path(__file__).parents[3] / "deploy"
 VIEWPORT = "/api/v1/routes/viewport/?west=14&south=49&east=15&north=50&zoom=10"
 ROUTE_ID = "0b9f3a52-6c1e-4c3e-9a8e-2f1d4c5b6a7e"
 GPX_KEY = "gpx/0b/route.gpx"
+SNAPSHOT_VERSION = "0123456789abcdef"
+SNAPSHOT_TILES = bytes(range(256)) * 4
 
 pytestmark = [
     pytest.mark.nginx,
@@ -125,12 +127,20 @@ def _start_nginx(tmp_path: Path, *, api_rs_port: int, django_port: int, routes: 
     media = tmp_path / "media"
     (media / GPX_KEY).parent.mkdir(parents=True)
     (media / GPX_KEY).write_bytes(b"<gpx>payload</gpx>")
+    snapshot = tmp_path / "snapshot"
+    (snapshot / "v" / SNAPSHOT_VERSION).mkdir(parents=True)
+    (snapshot / "current.json").write_text(json.dumps({"version": SNAPSHOT_VERSION}))
+    (snapshot / "v" / SNAPSHOT_VERSION / "routes.pmtiles").write_bytes(SNAPSHOT_TILES)
+    (snapshot / "v" / SNAPSHOT_VERSION / "ids.json").write_text("[]")
+    (snapshot / ".lock").write_text("")
     config = (DEPLOY / "nginx.conf").read_text()
     assert "include /etc/nginx/bikemapy.d/*.conf;" in config
     assert "alias /app/storage/media/;" in config
+    assert config.count("/app/snapshot/") == 2
     config = (
         config.replace("/etc/nginx/bikemapy.d", str(snippets))
         .replace("alias /app/storage/media/;", f"alias {media}/;")
+        .replace("/app/snapshot/", f"{snapshot}/")
         .replace("/etc/nginx/proxy_params", str(DEPLOY / "proxy_params"))
         .replace("http://backend:8000", f"http://127.0.0.1:{django_port}")
         .replace("listen 80;", f"listen 127.0.0.1:{port};")
@@ -370,3 +380,58 @@ def test_the_addresses_of_one_ipv6_64_share_a_limit(nginx: int) -> None:
 def test_ipv4_addresses_keep_a_limit_each(nginx: int) -> None:
     clients = [f"203.0.113.{i}" for i in range(1, 71)] + ["::ffff:198.51.100.1"] * 2
     assert set(_statuses_from(nginx, clients)) == {200}
+
+
+def test_the_snapshot_pointer_is_public_json_cached_for_a_minute(nginx: int) -> None:
+    status, body, headers = _raw(nginx, "/snapshot/current.json")
+    assert status == 200 and json.loads(body) == {"version": SNAPSHOT_VERSION}
+    assert headers["Content-Type"] == "application/json"
+    assert headers["Cache-Control"] == "public, max-age=60"
+    assert headers["Access-Control-Allow-Origin"] == "*"
+
+
+def test_snapshot_versions_are_immutable_and_serve_ranges_to_any_origin(nginx: int) -> None:
+    path = f"/snapshot/v/{SNAPSHOT_VERSION}/routes.pmtiles"
+    status, body, headers = _raw(
+        nginx, path, headers={"Range": "bytes=10-19", "Origin": "https://bikemapy.cz"}
+    )
+    assert status == 206 and body == SNAPSHOT_TILES[10:20]
+    assert headers["Content-Range"] == f"bytes 10-19/{len(SNAPSHOT_TILES)}"
+    assert headers["Content-Type"] == "application/vnd.pmtiles"
+    assert headers["Cache-Control"] == "public, max-age=31536000, immutable"
+    assert headers["Access-Control-Allow-Origin"] == "*"
+    assert "Content-Range" in headers["Access-Control-Expose-Headers"]
+    assert headers["ETag"]
+    status, body, headers = _raw(nginx, f"/snapshot/v/{SNAPSHOT_VERSION}/ids.json")
+    assert status == 200 and body == b"[]"
+    assert headers["Content-Type"] == "application/json"
+
+
+def test_snapshot_range_preflights_are_answered(nginx: int) -> None:
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{nginx}/snapshot/v/{SNAPSHOT_VERSION}/routes.pmtiles",
+        method="OPTIONS",
+        headers={"Origin": "https://bikemapy.cz", "Access-Control-Request-Headers": "range"},
+    )
+    with urllib.request.urlopen(request, timeout=5) as response:
+        assert response.status == 204
+        assert response.headers["Access-Control-Allow-Origin"] == "*"
+        assert "Range" in response.headers["Access-Control-Allow-Headers"]
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/snapshot/v/fedcba9876543210/routes.pmtiles",
+        "/snapshot/.lock",
+        "/snapshot/",
+        f"/snapshot/v/{SNAPSHOT_VERSION}/",
+        f"/snapshot/v/{SNAPSHOT_VERSION}/other.json",
+        "/snapshot/v/0123/routes.pmtiles",
+    ],
+)
+def test_nothing_else_in_the_snapshot_directory_is_served(nginx: int, path: str) -> None:
+    status, _, headers = _raw(nginx, path)
+    assert status == 404
+    # A missing version must not stay cached for a year.
+    assert "Cache-Control" not in headers

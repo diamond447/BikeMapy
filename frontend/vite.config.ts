@@ -40,6 +40,8 @@ export default defineConfig(({ command, mode }) => {
     test: {
       environment: 'jsdom',
       setupFiles: './src/test/setup.ts',
+      // The map uses the viewport API in tests; snapshot tests switch it on.
+      env: { VITE_ROUTE_SNAPSHOT: 'false' },
       include: ['src/**/*.test.{ts,tsx}'],
       coverage: {
         provider: 'v8',

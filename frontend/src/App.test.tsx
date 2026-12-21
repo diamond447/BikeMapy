@@ -9,7 +9,10 @@ const { MockMap } = vi.hoisted(() => {
     layers = new Set<string>()
     handlers: Record<string, (event?: never) => void> = {}
     loadListeners = 0
-    features: Array<{ properties: { routeId: string } }> = []
+    features: Array<{ id?: number; source?: string; properties: { routeId?: string } }> = []
+    layerOrder: Array<{ id: string; before?: string }> = []
+    filters: Record<string, unknown> = {}
+    layout: Record<string, Record<string, unknown>> = {}
     constructor() {
       MockMap.last = this
     }
@@ -35,14 +38,28 @@ const { MockMap } = vi.hoisted(() => {
     getSource(id: string) {
       return this.sources[id]
     }
-    addLayer(layer: { id: string }) {
+    addLayer(layer: { id: string }, before?: string) {
       this.layers.add(layer.id)
+      this.layerOrder.push({ id: layer.id, before })
       return this
+    }
+    removeLayer(id: string) {
+      this.layers.delete(id)
+    }
+    removeSource(id: string) {
+      delete this.sources[id]
+    }
+    off() {
+      return this
+    }
+    setFilter(id: string, filter: unknown) {
+      this.filters[id] = filter
     }
     getLayer(id: string) {
       return this.layers.has(id) ? { id } : undefined
     }
-    setLayoutProperty() {
+    setLayoutProperty(id: string, name: string, value: unknown) {
+      this.layout[id] = { ...this.layout[id], [name]: value }
       return this
     }
     queryRenderedFeatures() {
@@ -57,6 +74,10 @@ const { MockMap } = vi.hoisted(() => {
     getZoom() {
       return 7.5
     }
+    canvas = { style: { cursor: '' } }
+    getCanvas() {
+      return this.canvas
+    }
     jumpTo = vi.fn()
     fitBounds = vi.fn()
     remove() {
@@ -70,6 +91,12 @@ vi.mock('maplibre-gl', () => ({
   AttributionControl: class {},
   NavigationControl: class {},
   setWorkerUrl: vi.fn(),
+  addProtocol: vi.fn(),
+}))
+vi.mock('pmtiles', () => ({
+  Protocol: class {
+    tile = vi.fn()
+  },
 }))
 
 // The thread groups come from whatever each test serves for the route list: a plain
@@ -1574,5 +1601,137 @@ describe('BikeMapy route discovery', () => {
     expect(fetchMock).not.toHaveBeenCalled()
     expect(turnstileReset).not.toHaveBeenCalled()
     expect(token).toHaveValue('still-valid-token')
+  })
+})
+
+describe('route snapshot', () => {
+  const VERSION = '0123456789abcdef'
+  const snapshotFetch = (pointer: { ok: boolean; body?: unknown } = { ok: true }) =>
+    vi.fn(async (url: string) => {
+      if (url.endsWith('/snapshot/current.json'))
+        return {
+          ok: pointer.ok,
+          status: pointer.ok ? 200 : 404,
+          json: async () =>
+            pointer.body ?? {
+              version: VERSION,
+              tiles: `v/${VERSION}/routes.pmtiles`,
+              ids: `v/${VERSION}/ids.json`,
+              routes: 2,
+            },
+        }
+      return { ok: true, status: 200, json: async () => [route.id, secondRoute.id] }
+    })
+  const viewportCalls = () =>
+    (vi.mocked(apiClient.GET).mock.calls as unknown as [string, unknown][]).filter(([path]) =>
+      path.includes('/viewport/'),
+    )
+  // What a first visit shows: routes of at least 5 km.
+  const FIVE_KM = ['all', ['has', 'd'], ['>=', ['get', 'd'], 5000]]
+
+  beforeEach(() => {
+    localStorage.clear()
+    window.history.replaceState({}, '', '/')
+    vi.stubEnv('VITE_ROUTE_SNAPSHOT', 'true')
+    mockApi(true)
+  })
+  afterEach(() => {
+    cleanup()
+    vi.restoreAllMocks()
+    vi.unstubAllEnvs()
+    vi.unstubAllGlobals()
+  })
+
+  it('draws the unfiltered map from the snapshot and selects a clicked route', async () => {
+    const fetchMock = snapshotFetch()
+    vi.stubGlobal('fetch', fetchMock)
+    render(<App />)
+    await waitFor(() => expect(MockMap.last?.sources['route-snapshot']).toBeDefined())
+    const map = MockMap.last!
+    expect(fetchMock).toHaveBeenCalledWith(
+      'http://localhost:8000/snapshot/current.json',
+      expect.anything(),
+    )
+    expect(fetchMock).toHaveBeenCalledWith(
+      `http://localhost:8000/snapshot/v/${VERSION}/ids.json`,
+      expect.anything(),
+    )
+    // Under the hover and the selected route, like the API's lines.
+    expect(map.layerOrder).toContainEqual({ id: 'snapshot-routes', before: 'hovered-route' })
+    expect(map.layerOrder).toContainEqual({
+      id: 'snapshot-hovered',
+      before: 'selected-route-halo',
+    })
+    await waitFor(() => expect(map.layout['snapshot-routes']?.visibility).toBe('visible'))
+    expect(document.querySelector('.map-canvas')).toHaveAttribute('data-map-snapshot', VERSION)
+    expect(map.filters['snapshot-routes']).toEqual(FIVE_KM)
+    expect(viewportCalls()).toHaveLength(0)
+
+    // A feature's id is its route's place in ids.json, from 1.
+    map.features = [{ id: 2, source: 'route-snapshot', properties: {} }]
+    map.handlers.click?.({ point: { x: 1, y: 1 } } as never)
+    await waitFor(() =>
+      expect(apiClient.GET).toHaveBeenCalledWith('/api/v1/routes/{route_id}/geometry/', {
+        params: { path: { route_id: secondRoute.id } },
+      }),
+    )
+    map.handlers.mousemove?.({ point: { x: 1, y: 1 } } as never)
+    await waitFor(() =>
+      expect(map.filters['snapshot-hovered']).toEqual(['all', FIVE_KM, ['==', ['id'], 2]]),
+    )
+    expect(viewportCalls()).toHaveLength(0)
+  })
+
+  it('filters distance and ascent itself, without the viewport API', async () => {
+    vi.stubGlobal('fetch', snapshotFetch())
+    window.history.replaceState({}, '', '/?dmin=0&emax=800')
+    render(<App />)
+    await waitFor(() =>
+      expect(MockMap.last?.filters['snapshot-routes']).toEqual([
+        'all',
+        ['has', 'a'],
+        ['<=', ['get', 'a'], 800],
+      ]),
+    )
+    expect(viewportCalls()).toHaveLength(0)
+  })
+
+  it('asks the viewport API while a filter is set and hides the snapshot', async () => {
+    vi.stubGlobal('fetch', snapshotFetch())
+    const user = userEvent.setup()
+    render(<App />)
+    await waitFor(() => expect(MockMap.last?.layout['snapshot-routes']?.visibility).toBe('visible'))
+    await user.type(screen.getByRole('searchbox', { name: /search routes/i }), 'ridge')
+    await waitFor(() => expect(viewportCalls().length).toBeGreaterThan(0))
+    for (const [, options] of viewportCalls())
+      expect((options as { params: { query: Record<string, unknown> } }).params.query.search).toBe(
+        'ridge',
+      )
+    expect(MockMap.last!.layout['snapshot-routes']?.visibility).toBe('none')
+  })
+
+  it('goes back to the viewport API when the snapshot tiles fail', async () => {
+    vi.stubGlobal('fetch', snapshotFetch())
+    render(<App />)
+    await waitFor(() => expect(MockMap.last?.sources['route-snapshot']).toBeDefined())
+    expect(viewportCalls()).toHaveLength(0)
+    MockMap.last!.handlers.error?.({ sourceId: 'route-snapshot', error: new Error('416') } as never)
+    await waitFor(() => expect(viewportCalls().length).toBeGreaterThan(0))
+    expect(MockMap.last!.sources['route-snapshot']).toBeUndefined()
+    expect(screen.queryByText(/map tiles/i)).not.toBeInTheDocument()
+  })
+
+  it.each([
+    ['is missing', { ok: false }],
+    [
+      'names a file outside its version',
+      { ok: true, body: { version: VERSION, tiles: '../x', ids: 'y' } },
+    ],
+    ['has a bad version', { ok: true, body: { version: '../../etc', tiles: 'a', ids: 'b' } }],
+  ])('uses the viewport API when the pointer %s', async (_, pointer) => {
+    vi.stubGlobal('fetch', snapshotFetch(pointer))
+    render(<App />)
+    await waitFor(() => expect(viewportCalls().length).toBeGreaterThan(0))
+    expect(MockMap.last?.sources['route-snapshot']).toBeUndefined()
   })
 })
