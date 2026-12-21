@@ -65,7 +65,13 @@ The production Compose file needs Docker Compose 2.17 or newer. All services
 use `restart: unless-stopped`; the backend, worker and beat run under
 Docker's init and check `migrate --check` before starting. The worker forks
 `CELERY_WORKER_CONCURRENCY` processes (default 2), and gunicorn runs
-`WEB_WORKERS` (default 3).
+`WEB_WORKERS` (default 3) and ends a request after `GUNICORN_TIMEOUT` seconds
+(default 110, under Nginx's 120). Every service has a memory limit, so one cannot
+take a small host's memory from PostgreSQL: `BACKEND_MEM_LIMIT`, `DB_MEM_LIMIT`
+and `WORKER_MEM_LIMIT` (768m each; the backend's includes the scheduled tasks
+lean mode runs in it), fixed ones for Nginx, Redis and beat, and 512m for
+api-rs. PostgreSQL, Redis and Nginx are pinned by digest, since a release pulls
+before it restarts; Dependabot proposes new digests.
 
 ## Release
 

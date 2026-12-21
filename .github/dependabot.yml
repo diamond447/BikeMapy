@@ -39,3 +39,10 @@ updates:
       frontend-runtime:
         dependency-type: production
         update-types: [minor, patch]
+  # The digests of PostgreSQL, Redis and Nginx in the production Compose file.
+  - package-ecosystem: docker-compose
+    directory: /deploy
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7

@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+import yaml
 from scripts.rehearse_launch import runtime_env
 
 
@@ -374,6 +375,20 @@ def test_production_compose_binds_proxy_and_bounds_worker_concurrency(
     assert port["host_ip"] == expected
     assert port["published"] == "8080"
     assert "--concurrency 2" in services["worker"]["command"][-1]
+    assert "--timeout 110" in services["backend"]["command"][-1]
+    assert services["db"]["mem_limit"] == str(768 * 1024 * 1024)
+
+
+def test_production_compose_pins_third_party_images_and_bounds_memory() -> None:
+    """A release pulls first: a new build of a tag must not restart a service, and
+    no service may take the whole host's memory."""
+
+    root = Path(__file__).parents[3]
+    services = yaml.safe_load((root / "deploy" / "compose.production.yml").read_text())["services"]
+    for name, service in services.items():
+        image = service["image"]
+        assert image.startswith("${BIKEMAPY_BACKEND_IMAGE:?") or "@sha256:" in image, name
+        assert service.get("mem_limit"), name
 
 
 def test_api_rs_routes_overlay_only_adds_the_nginx_routes_file(tmp_path: Path) -> None:
