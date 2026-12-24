@@ -71,6 +71,13 @@ def test_pnpm_report_blocks_only_unaccepted_high_and_critical_advisories(tmp_pat
     assert [advisory["github_advisory_id"] for advisory in blocking] == ["GHSA-open"]
 
 
+def test_failed_pnpm_audit_does_not_pass(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    file = str(_write(tmp_path, {"python": [], "frontend": []}))
+    for reply, expected in (('{"error": {"code": "ERR"}}', 1), ('{"advisories": {}}', 0)):
+        monkeypatch.setattr("sys.stdin", io.StringIO(reply))
+        assert main(["pnpm", "--file", file]) == expected
+
+
 def test_pull_request_is_not_blocked_by_what_its_base_already_has(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

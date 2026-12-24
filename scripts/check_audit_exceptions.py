@@ -114,6 +114,10 @@ def main(argv: list[str] | None = None) -> int:
         print(" ".join(pip_audit_args(exceptions)))
         return 0
     report = json.load(sys.stdin)
+    if "advisories" not in report:
+        # A registry error is a JSON reply too, and it is not a clean audit.
+        print(f"pnpm audit did not run: {report.get('error', report)}", file=sys.stderr)
+        return 1
     blocking = blocking_pnpm_advisories(report, exceptions)
     for advisory in blocking:
         print(
