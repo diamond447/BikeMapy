@@ -1,5 +1,6 @@
 """The dependency audits accept only documented, unexpired exceptions."""
 
+import io
 import json
 from datetime import date
 from pathlib import Path
@@ -68,3 +69,29 @@ def test_pnpm_report_blocks_only_unaccepted_high_and_critical_advisories(tmp_pat
     }
     blocking = blocking_pnpm_advisories(report, load_exceptions(path, today=TODAY))
     assert [advisory["github_advisory_id"] for advisory in blocking] == ["GHSA-open"]
+
+
+def test_pull_request_is_not_blocked_by_what_its_base_already_has(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def report(*ids: str) -> str:
+        return json.dumps(
+            {"advisories": {i: {"github_advisory_id": i, "severity": "high"} for i in ids}}
+        )
+
+    file = str(_write(tmp_path, {"python": [], "frontend": []}))
+    base = tmp_path / "base.json"
+    base.write_text(report("GHSA-old"), encoding="utf-8")
+    command = ["pnpm", "--file", file, "--known", str(base)]
+    monkeypatch.setattr("sys.stdin", io.StringIO(report("GHSA-old")))
+    assert main(command) == 0
+    monkeypatch.setattr("sys.stdin", io.StringIO(report("GHSA-old", "GHSA-new")))
+    assert main(command) == 1
+
+    base.write_text(
+        json.dumps({"dependencies": [{"name": "example", "vulns": [{"id": "GHSA-old"}]}]}),
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    assert main(["pip-audit-args", "--file", file, "--known", str(base)]) == 0
+    assert capsys.readouterr().out == "--ignore-vuln GHSA-old\n"
