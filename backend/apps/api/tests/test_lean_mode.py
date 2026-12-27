@@ -68,7 +68,10 @@ def test_run_periodic_tasks_runs_the_beat_schedule_without_the_crawl() -> None:
     lines = out.getvalue().splitlines()
     scheduled = {entry["task"] for entry in settings.CELERY_BEAT_SCHEDULE.values()}
     crawl = "bikemapy.ingestion.incremental_bikeforum_crawl"
-    assert {line.removesuffix(": ok") for line in lines} == scheduled - {crawl}
+    # Lean deployments rebuild the route snapshot from its own timer.
+    snapshot = "bikemapy.catalogue.build_route_snapshot"
+    assert snapshot in scheduled
+    assert {line.removesuffix(": ok") for line in lines} == scheduled - {crawl, snapshot}
 
 
 def test_switched_off_crawler_leaves_the_beat_schedule() -> None:

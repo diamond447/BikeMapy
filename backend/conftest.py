@@ -2,6 +2,7 @@
 
 import os
 from collections.abc import Generator, Iterator
+from typing import Any
 
 import pytest
 from django.core.cache import caches
@@ -39,3 +40,10 @@ def _fresh_response_cache() -> Iterator[None]:
     caches["responses"].clear()
     yield
     caches["responses"].clear()
+
+
+@pytest.fixture(autouse=True)
+def _snapshot_dir(tmp_path_factory: pytest.TempPathFactory, settings: Any) -> None:
+    """The route snapshot (run_periodic_tasks builds it too) stays out of the checkout."""
+
+    settings.ROUTE_SNAPSHOT_DIR = tmp_path_factory.mktemp("snapshot")

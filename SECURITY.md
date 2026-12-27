@@ -32,7 +32,8 @@ exact locations removed. Only the latest `main` is supported.
 
 CodeQL fails on high and critical findings and Gitleaks scans the history.
 `pip-audit` fails on any known vulnerability, `pnpm audit` on high and
-critical ones. An accepted
+critical ones. A pull request fails only on what it adds; an advisory that
+`main` already has fails the run on `main` and the weekly one. An accepted
 dependency finding needs an entry with a reason and an expiry date in
 `.github/audit-exceptions.json`. A failing weekly scheduled run opens a
 `security-assurance` issue.

@@ -31,7 +31,8 @@ someone else.
 
 The owner records the decision and its reason. A removal deletes the GPX file
 and keeps the source URL and decision so the route is not imported again.
-Cached page HTML is cleared within 24 hours anyway; copies in backups expire
-with the backups (30 daily snapshots on the host, 90 offline) unless they are
-removed earlier for an urgent request. A report's contact e-mail is deleted
-90 days after it is closed.
+Cached page HTML and the static route map (`/snapshot/`, rebuilt within
+minutes; open pages load the new one within ten minutes) are cleared within 24
+hours anyway. Copies in backups expire with the backups (30 daily snapshots on
+the host, 90 offline) unless they are removed earlier for an urgent request. A
+report's contact e-mail is deleted 90 days after it is closed.
