@@ -3,6 +3,9 @@
 ``validate`` fails on a malformed or expired entry, ``pip-audit-args`` prints
 ``--ignore-vuln`` arguments, and ``pnpm`` reads ``pnpm audit --json`` from
 stdin and fails on a high or critical advisory without an exception.
+
+``--known`` takes the same tool's report for a pull request's base branch: an
+advisory that is already on ``main`` is not the pull request's to fix.
 """
 
 from __future__ import annotations
@@ -66,28 +69,42 @@ def blocking_pnpm_advisories(
     report: dict[str, Any], exceptions: dict[str, list[dict[str, Any]]]
 ) -> list[dict[str, Any]]:
     accepted = {str(entry["id"]).upper() for entry in exceptions["frontend"]}
-    blocking = []
+    return [
+        advisory
+        for advisory in (report.get("advisories") or {}).values()
+        if str(advisory.get("severity", "")).lower() in BLOCKING_SEVERITIES
+        and not pnpm_identifiers(advisory) & accepted
+    ]
+
+
+def pnpm_identifiers(advisory: dict[str, Any]) -> set[str]:
+    return {
+        str(advisory.get("github_advisory_id", "")).upper(),
+        *(str(cve).upper() for cve in advisory.get("cves") or []),
+    }
+
+
+def add_known(exceptions: dict[str, list[dict[str, Any]]], report: dict[str, Any]) -> None:
+    """Accept what the base branch's pnpm or pip-audit report already lists."""
     for advisory in (report.get("advisories") or {}).values():
-        if str(advisory.get("severity", "")).lower() not in BLOCKING_SEVERITIES:
-            continue
-        identifiers = {
-            str(advisory.get("github_advisory_id", "")).upper(),
-            *(str(cve).upper() for cve in advisory.get("cves") or []),
-        }
-        if identifiers & accepted:
-            continue
-        blocking.append(advisory)
-    return blocking
+        exceptions["frontend"].extend(
+            {"id": known} for known in pnpm_identifiers(advisory) if known
+        )
+    for dependency in report.get("dependencies") or []:
+        exceptions["python"].extend({"id": vuln["id"]} for vuln in dependency.get("vulns") or [])
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("command", choices=("validate", "pip-audit-args", "pnpm"))
     parser.add_argument("--file", type=Path, default=DEFAULT_PATH)
+    parser.add_argument("--known", type=Path, help="the base branch's audit report")
     parser.add_argument("--today", type=date.fromisoformat, default=date.today())
     args = parser.parse_args(argv)
     try:
         exceptions = load_exceptions(args.file, today=args.today)
+        if args.known:
+            add_known(exceptions, json.loads(args.known.read_text(encoding="utf-8")))
     except (OSError, json.JSONDecodeError, ExceptionFileError) as exc:
         print(f"audit exceptions: {exc}", file=sys.stderr)
         return 1
@@ -97,6 +114,10 @@ def main(argv: list[str] | None = None) -> int:
         print(" ".join(pip_audit_args(exceptions)))
         return 0
     report = json.load(sys.stdin)
+    if "advisories" not in report:
+        # A registry error is a JSON reply too, and it is not a clean audit.
+        print(f"pnpm audit did not run: {report.get('error', report)}", file=sys.stderr)
+        return 1
     blocking = blocking_pnpm_advisories(report, exceptions)
     for advisory in blocking:
         print(

@@ -72,6 +72,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The merge commit and the base branch it is audited against.
+          fetch-depth: 2
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -87,9 +89,20 @@ jobs:
         run: python scripts/check_audit_exceptions.py validate
       - name: Audit locked runtime dependencies
         run: |
-          read -r -a ignores <<< "$(python scripts/check_audit_exceptions.py pip-audit-args)"
-          uv tool run --from "pip-audit==2.9.0" pip-audit --strict "${ignores[@]}" \
-            -r /tmp/bikemapy-requirements.txt
+          audit() { uv tool run --from "pip-audit==2.9.0" pip-audit --strict "$@"; }
+          known=()
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            # What main already has is not this pull request's to fix.
+            mkdir /tmp/base
+            git show HEAD^1:uv.lock > /tmp/base/uv.lock
+            git show HEAD^1:pyproject.toml > /tmp/base/pyproject.toml
+            uv export --directory /tmp/base --frozen --no-dev --no-emit-project \
+              --format requirements.txt --output-file /tmp/base/requirements.txt > /dev/null
+            audit --format json -r /tmp/base/requirements.txt > /tmp/base/audit.json || true
+            known=(--known /tmp/base/audit.json)
+          fi
+          read -r -a ignores <<< "$(python scripts/check_audit_exceptions.py pip-audit-args "${known[@]}")"
+          audit "${ignores[@]}" -r /tmp/bikemapy-requirements.txt
 
   frontend-audit:
     name: Frontend dependency audit
@@ -99,6 +112,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The merge commit and the base branch it is audited against.
+          fetch-depth: 2
       - name: Set up pnpm
         uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
         with:
@@ -116,8 +131,18 @@ jobs:
         working-directory: frontend
         # pnpm exits non-zero on any finding; the script decides.
         run: |
+          known=()
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            # What main already has is not this pull request's to fix.
+            mkdir /tmp/base
+            for file in package.json pnpm-lock.yaml; do
+              git show "HEAD^1:frontend/$file" > "/tmp/base/$file"
+            done
+            (cd /tmp/base && pnpm audit --json > audit.json) || true
+            known=(--known /tmp/base/audit.json)
+          fi
           pnpm audit --json > /tmp/pnpm-audit.json || true
-          python ../scripts/check_audit_exceptions.py pnpm < /tmp/pnpm-audit.json
+          python ../scripts/check_audit_exceptions.py pnpm "${known[@]}" < /tmp/pnpm-audit.json
 
   report-scheduled-result:
     name: Track the scheduled result in an issue
