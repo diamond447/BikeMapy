@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Read-only BikeMapy public API, served beside the Django backend"
-license-file = "../LICENSE"
+license = "AGPL-3.0-or-later"
 publish = false
 
 [dependencies]

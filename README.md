@@ -14,7 +14,7 @@
 [![Open pull requests](https://img.shields.io/github/issues-pr/diamond447/BikeMapy?label=open%20PRs&style=flat-square&logo=github&color=2f6f5e)](https://github.com/diamond447/BikeMapy/pulls)
 [![Closed pull requests](https://img.shields.io/github/issues-pr-closed/diamond447/BikeMapy?label=closed%20PRs&style=flat-square&logo=github&color=6f42c1)](https://github.com/diamond447/BikeMapy/pulls?q=is%3Apr+is%3Aclosed)
 [![Last commit](https://img.shields.io/github/last-commit/diamond447/BikeMapy?style=flat-square&color=e0703b)](https://github.com/diamond447/BikeMapy/commits/main)
-[![License: MIT](https://img.shields.io/github/license/diamond447/BikeMapy?style=flat-square&color=3d7ea6)](LICENSE)
+[![License: AGPL-3.0](https://img.shields.io/github/license/diamond447/BikeMapy?style=flat-square&color=3d7ea6)](LICENSE)
 
 [![Python 3.13](https://img.shields.io/badge/Python-3.13-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![Django 6.1](https://img.shields.io/badge/Django-6.1-092E20?style=flat-square&logo=django&logoColor=white)](https://www.djangoproject.com/)
@@ -138,7 +138,10 @@ separate private repositories.
 
 ## 📄 License
 
-The source code is MIT licensed (see [LICENSE](LICENSE)). The licence does not
+The source code is licensed under the GNU Affero General Public License v3.0 or
+later (see [LICENSE](LICENSE)). Anyone who runs a modified BikeMapy as a service
+must offer its users the modified source. Versions published before the change
+remain available under the MIT License. The licence does not
 cover third-party maps, routes, GPX files or forum content. Map data
 © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), cycle
 routes by [Waymarked Trails](https://cycling.waymarkedtrails.org/). BikeMapy is an
