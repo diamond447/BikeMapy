@@ -35,6 +35,10 @@ export function SidebarFooter({
         <a href={`${legalDocumentsUrl}/removal-policy.md`} target="_blank" rel="noreferrer">
           {copy.removalPolicy}
         </a>
+        {/* AGPL-3.0 section 13: users of the service can get its source. */}
+        <a href="https://github.com/diamond447/BikeMapy" target="_blank" rel="noreferrer">
+          {copy.sourceCode}
+        </a>
       </nav>
       <span className="app-footer-attribution">
         {copy.mapAttribution}:{' '}
