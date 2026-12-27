@@ -8,7 +8,8 @@ import {
   routeApiUrl,
 } from '../functions/metadata'
 import { onRequest as onRouteRequest } from '../functions/index'
-import { onRequest as onSitemapRequest, renderSitemap } from '../functions/sitemap.xml'
+import { onRequestGet as onRoutePage } from '../functions/trasa/[name]/[id]'
+import { onRequest as onSitemapRequest } from '../functions/sitemap.xml'
 
 const routeId = '123e4567-e89b-12d3-a456-426614174000'
 
@@ -56,6 +57,28 @@ describe('Pages metadata functions', () => {
     expect(html).toContain('name="twitter:card" content="summary"')
     expect(html).toContain('rel="canonical" href="https://rides.example.test/?route=')
     expect(html).not.toContain('content="generic"')
+  })
+
+  it('describes a shared route by its length and climb', async () => {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          id: routeId,
+          slug: 'south-ridge',
+          title: 'South Ridge',
+          distance_m: '48536.07',
+          ascent_m: null,
+        }),
+      ),
+    )
+    const route = await fetchPublicRoute(fetcher, 'https://api.example.test', routeId)
+    if (route === 'gone') throw new Error('route expected')
+    const describe = (ascentM?: number) =>
+      renderRouteDocument('<head></head>', { ...route!, ascentM }, 'https://rides.example.test')
+        .match(/og:description" content="([^"]*)"/)?.[1]
+        .replace(/\s/g, ' ')
+    expect(describe()).toMatch(/^48,5 km · Trasa na kole/)
+    expect(describe(1667.9)).toMatch(/^48,5 km · stoupání 1 668 m · Trasa/)
   })
 
   it('does not expand replacement patterns from route titles', () => {
@@ -145,6 +168,7 @@ describe('Pages metadata functions', () => {
       env: { PUBLIC_API_ORIGIN: 'https://api.example.test' },
       next,
     })
+    expect(response.status).toBe(404)
     expect(await response.text()).toBe(fallbackBody)
   })
 
@@ -197,7 +221,7 @@ describe('Pages metadata functions', () => {
       return new Response(
         JSON.stringify(
           page === '1'
-            ? { results: firstPage, next: 'https://api.example.test/routes?page=2' }
+            ? { count: 104, results: firstPage }
             : {
                 results: [
                   { id: 'route-final', slug: 'final-route' },
@@ -205,7 +229,6 @@ describe('Pages metadata functions', () => {
                   { slug: 'route-missing-id' },
                   null,
                 ],
-                next: null,
               },
         ),
       )
@@ -224,6 +247,112 @@ describe('Pages metadata functions', () => {
     expect(body).not.toContain('route-missing-slug')
     expect(fetcher).toHaveBeenCalledTimes(2)
     expect(next).not.toHaveBeenCalled()
+  })
+
+  it('lists the whole catalogue while the API cache is cold', async () => {
+    vi.useFakeTimers()
+    const fetcher = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
+      const page = Number(new URL(String(input)).searchParams.get('page'))
+      await new Promise((resolve) => setTimeout(resolve, 550))
+      init?.signal?.throwIfAborted()
+      const results = Array.from({ length: page === 19 ? 93 : 100 }, (_, index) => ({
+        id: `route-${page}-${index}`,
+        slug: 'public',
+      }))
+      return new Response(JSON.stringify({ count: 1893, results }))
+    })
+    vi.stubGlobal('fetch', fetcher)
+    const next = vi.fn()
+    const pending = onSitemapRequest({
+      request: new Request('https://rides.example.test/sitemap.xml'),
+      env: { PUBLIC_API_ORIGIN: 'https://api.example.test' },
+      next,
+    })
+    await vi.runAllTimersAsync()
+    expect((await (await pending).text()).match(/<url>/g)).toHaveLength(1894)
+    expect(fetcher).toHaveBeenCalledTimes(19)
+    expect(next).not.toHaveBeenCalled()
+  })
+
+  describe('with the static catalogue', () => {
+    const page = 'r/' + routeId
+    const file = (title: string) => ({
+      route: { id: routeId, title, distance_m: '12345', sources: [] },
+    })
+    const files: Record<string, unknown> = {
+      [`${page}.old.json`]: file('Old'),
+      [`${page}.new.json`]: file('Okruh <b>'),
+      'pages.json': [[routeId, 'Okruh Šumava']],
+    }
+    const env = {
+      PUBLIC_API_ORIGIN: 'https://api.example.test',
+      PUBLIC_SITE_URL: 'https://rides.example.test',
+      VITE_STATIC_CATALOGUE_URL: 'https://files.example.test/',
+      CATALOGUE: {
+        list: ({ prefix }: { prefix: string }) =>
+          Promise.resolve({
+            objects: Object.keys(files)
+              .filter((key) => key.startsWith(prefix))
+              .map((key) => ({ key, uploaded: new Date(key.includes('new') ? 2 : 1) })),
+          }),
+        get: (key: string) =>
+          Promise.resolve(key in files ? { json: () => Promise.resolve(files[key]) } : null),
+      },
+    }
+    // As on Pages: only / has a file, any other address gets 404.html.
+    const next = (input?: Request | string) =>
+      Promise.resolve(
+        input === 'https://rides.example.test/'
+          ? new Response('<html><head></head><div id="root"></div></html>')
+          : new Response('404.html', { status: 404 }),
+      )
+    const open = (id: string, overrides = {}) =>
+      onRoutePage({
+        request: new Request(`https://rides.example.test/trasa/x/${id}`),
+        env: { ...env, ...overrides },
+        params: { name: 'x', id },
+        next,
+      })
+
+    it('makes the page of a route from its newest file, on both of its addresses', async () => {
+      const fetcher = vi.fn<typeof fetch>()
+      vi.stubGlobal('fetch', fetcher)
+      const shared = await onRouteRequest({
+        request: new Request(`https://rides.example.test/?route=${routeId}`),
+        env,
+        next,
+      })
+      for (const response of [await open(routeId), shared]) {
+        expect(response.status).toBe(200)
+        const html = await response.text()
+        expect(html).toContain('<h1>Okruh &lt;b&gt;</h1>')
+        expect(html).toContain(`href="https://rides.example.test/trasa/okruh-b/${routeId}"`)
+      }
+      expect(fetcher).not.toHaveBeenCalled()
+    })
+
+    it('answers 404 with the app for a route that is not published', async () => {
+      const response = await open('123e4567-e89b-12d3-a456-426614174999')
+      expect(response.status).toBe(404)
+      expect(await response.text()).toContain('id="root"')
+    })
+
+    it('leaves the page to the app when the bucket fails', async () => {
+      const list = () => Promise.reject(new Error('R2 is down'))
+      const response = await open(routeId, { CATALOGUE: { ...env.CATALOGUE, list } })
+      expect(response.status).toBe(200)
+    })
+
+    it('lists every route page in the sitemap', async () => {
+      const response = await onSitemapRequest({
+        request: new Request('https://rides.example.test/sitemap.xml'),
+        env,
+        next,
+      })
+      expect(await response.text()).toContain(
+        `<loc>https://rides.example.test/trasa/okruh-sumava/${routeId}</loc>`,
+      )
+    })
   })
 
   it('falls back to the static sitemap when the API fails', async () => {
@@ -250,7 +379,7 @@ describe('Pages metadata functions', () => {
       slug: `public-${index}`,
     }))
     const fetcher = vi.fn<typeof fetch>().mockImplementation(async () => {
-      return new Response(JSON.stringify({ results: fullPage, next: 'next-page' }))
+      return new Response(JSON.stringify({ count: 4501, results: fullPage }))
     })
     vi.stubGlobal('fetch', fetcher)
     const response = await onSitemapRequest({
@@ -259,7 +388,7 @@ describe('Pages metadata functions', () => {
       next,
     })
     expect(await response.text()).toBe(fallbackBody)
-    expect(fetcher).toHaveBeenCalledTimes(45)
+    expect(fetcher).toHaveBeenCalledTimes(1)
     expect(next).toHaveBeenCalledOnce()
   })
 
@@ -275,14 +404,5 @@ describe('Pages metadata functions', () => {
     expect(await response.text()).toBe('fallback')
     expect(next).toHaveBeenCalledOnce()
     expect(fetcher).not.toHaveBeenCalled()
-  })
-
-  it('renders only the homepage and supplied public route URLs', () => {
-    const sitemap = renderSitemap('https://rides.example.test', [
-      'https://rides.example.test/?route=one&slug=public',
-      'https://rides.example.test/?route=one&slug=public',
-    ])
-    expect(sitemap.match(/<url>/g)).toHaveLength(2)
-    expect(sitemap).toContain('https://rides.example.test/?route=one&amp;slug=public')
   })
 })

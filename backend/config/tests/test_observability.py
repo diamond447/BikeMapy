@@ -1,15 +1,12 @@
 import json
 import logging
 import os
+import signal
 import subprocess
+import sys
 from pathlib import Path
 
-import sentry_sdk
-from django.conf import settings
-from sentry_sdk.envelope import Envelope
-from sentry_sdk.transport import Transport
-
-from config.observability import JsonFormatter, scrub_event
+from config.observability import JsonFormatter
 
 
 def test_json_logs_redact_secrets_and_ip_addresses() -> None:
@@ -44,81 +41,19 @@ def test_json_logs_redact_compressed_ipv6_and_bearer_token() -> None:
     assert "Authorization: [REDACTED]" in payload["message"]
 
 
-def test_sentry_scrubbing_removes_request_pii() -> None:
-    event = {
-        "request": {
-            "headers": {"Authorization": "Bearer secret"},
-            "env": {"REMOTE_ADDR": "192.0.2.4"},
-            "data": {"message": "a report"},
-        },
-        "user": {"ip_address": "192.0.2.4", "email": "reporter@example.test"},
-        "extra": {"token": "secret", "message": "failed"},
-        "contexts": {
-            "report": {"message": "private report"},
-            "trace": {
-                "trace_id": "private report",
-                "span_id": "person@example.test",
-            },
-        },
-        "breadcrumbs": {
-            "values": [{"message": "private report", "data": {"email": "person@example.test"}}]
-        },
-        "exception": {
-            "values": [
-                {
-                    "type": "RuntimeError",
-                    "value": "private report",
-                    "stacktrace": {"frames": [{"vars": {"report": "private report"}}]},
-                }
-            ]
-        },
-        "threads": {"values": [{"name": "private report", "stacktrace": {"frames": []}}]},
-    }
-    scrubbed = scrub_event(event)
-    assert "request" not in scrubbed
-    assert "user" not in scrubbed
-    assert "extra" not in scrubbed
-    assert scrubbed["contexts"] == {}
-    assert scrubbed["breadcrumbs"] == {"values": [{}]}
-    assert scrubbed["threads"] == {"values": [{"stacktrace": {"frames": []}}]}
-    assert scrubbed["exception"] == {
-        "values": [{"type": "RuntimeError", "stacktrace": {"frames": [{}]}}]
-    }
-
-
-def test_configured_sentry_capture_runs_before_send_scrubber() -> None:
-    captured: list[dict[str, object]] = []
-    previous_client = getattr(sentry_sdk.get_global_scope(), "client", None)
-
-    class MemoryTransport(Transport):
-        def capture_envelope(self, envelope: Envelope) -> None:
-            for item in envelope.items:
-                if item.type == "event":
-                    captured.append(json.loads(item.get_bytes().decode("utf-8")))
-
-    sentry_sdk.init(
-        dsn="https://public@example.invalid/1",
-        transport=MemoryTransport,
-        before_send=scrub_event,
-        send_default_pii=False,
-        include_local_variables=False,
-    )
+def test_json_logs_name_the_line_of_an_exception_but_not_its_message() -> None:
     try:
-        scope = sentry_sdk.Scope()
-        scope.set_user({"ip_address": "2001:db8::1", "email": "person@example.test"})
-        scope.set_extra("Authorization", "Bearer top-secret")
-        sentry_sdk.capture_message("report processing failed", scope=scope)
-        sentry_sdk.flush()
-    finally:
-        sentry_sdk.get_client().close()
-        sentry_sdk.get_global_scope().set_client(previous_client)
-
-    assert captured
-    event = captured[0]
-    assert "2001:db8::1" not in repr(event)
-    assert "person@example.test" not in repr(event)
-    assert "top-secret" not in repr(event)
-    assert settings.SENTRY_RETENTION_DAYS == 30
+        raise ValueError("reporter@example.test")
+    except ValueError:
+        record = logging.LogRecord("test", logging.ERROR, __file__, 1, "failed", (), sys.exc_info())
+    line = JsonFormatter().format(record)
+    payload = json.loads(line)
+    assert payload["exception"] == "ValueError"
+    assert payload["trace"][-1].startswith(__file__)
+    assert payload["trace"][-1].endswith(
+        "test_json_logs_name_the_line_of_an_exception_but_not_its_message"
+    )
+    assert "reporter@example.test" not in line
 
 
 def test_nginx_diagnostic_adapter_redacts_native_error_details(tmp_path: Path) -> None:
@@ -140,3 +75,29 @@ def test_nginx_diagnostic_adapter_redacts_native_error_details(tmp_path: Path) -
     assert "raw-secret" not in result.stdout
     assert "upstream-secret" not in result.stdout
     assert "?token" not in result.stdout
+
+
+def test_nginx_adapter_passes_on_the_stop_signal_of_the_image(tmp_path: Path) -> None:
+    # SIGQUIT is the STOPSIGNAL of the nginx image; nginx then finishes its requests.
+    fake_nginx = tmp_path / "nginx"
+    fake_nginx.write_text(
+        f"#!{sys.executable}\n"
+        "import signal, sys\n"
+        "signal.signal(signal.SIGQUIT, lambda *_: sys.exit('finished'))\n"
+        "print('ready', flush=True)\n"
+        "signal.pause()\n"
+    )
+    fake_nginx.chmod(0o755)
+    adapter = Path(__file__).parents[3] / "deploy" / "nginx-json-entrypoint.sh"
+    environment = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"}
+    with subprocess.Popen(
+        [str(adapter)], stdout=subprocess.PIPE, text=True, env=environment
+    ) as run:
+        try:
+            assert run.stdout is not None
+            assert run.stdout.readline() == "ready\n"
+            run.send_signal(signal.SIGQUIT)
+            assert run.wait(timeout=5) == 1
+            assert "finished" in run.stdout.read()
+        finally:
+            run.kill()

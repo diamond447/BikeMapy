@@ -4,10 +4,9 @@
 set -eu
 
 error_pipe="/tmp/nginx-error.$$"
-cleanup() {
-  rm -f "$error_pipe"
-}
-trap cleanup EXIT INT TERM
+trap 'rm -f "$error_pipe"' EXIT
+# A killed container keeps its files, and the script has the same PID when it starts again.
+rm -f "$error_pipe"
 mkfifo "$error_pipe"
 awk '
   function escape(value) {
@@ -28,13 +27,16 @@ awk '
 logger_pid=$!
 nginx -g 'daemon off;' 2>"$error_pipe" &
 nginx_pid=$!
-forward_signal() {
-  kill -TERM "$nginx_pid" 2>/dev/null || true
-}
-trap 'forward_signal; cleanup' INT TERM
-set +e
-wait "$nginx_pid"
-status=$?
-set -e
+# The nginx image stops with SIGQUIT: finish the requests in progress, then exit.
+trap 'kill -QUIT "$nginx_pid" 2>/dev/null || true' QUIT
+trap 'kill -TERM "$nginx_pid" 2>/dev/null || true' INT TERM
+# A signal ends `wait` early; wait again until nginx itself is gone.
+while :; do
+  wait "$nginx_pid" || true
+  kill -0 "$nginx_pid" 2>/dev/null || break
+done
+# The signal can hide the exit status of the loop's last `wait`; asking again returns it.
+status=0
+wait "$nginx_pid" || status=$?
 wait "$logger_pid" || true
 exit "$status"

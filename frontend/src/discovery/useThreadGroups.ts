@@ -85,12 +85,12 @@ export function useThreadGroups(
           error: null,
         })
       })
-      .catch((error: unknown) => {
+      .catch(() => {
         if (controller.signal.aborted) return
         setState((current) => ({
           ...current,
           loading: false,
-          error: error instanceof Error ? error.message : copy.unavailable,
+          error: copy.unavailable,
         }))
       })
     return () => controller.abort()

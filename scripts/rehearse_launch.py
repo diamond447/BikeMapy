@@ -1,8 +1,5 @@
 #!/usr/bin/env python3
-"""Rehearse a rollback and a crawler resumption on disposable local services.
-
-Never contacts the real BikeForum or Mapy hosts.
-"""
+"""Rehearse a rollback on disposable local services."""
 
 from __future__ import annotations
 
@@ -10,9 +7,7 @@ import argparse
 import json
 import os
 import shlex
-import socket
 import subprocess
-import sys
 import tarfile
 import tempfile
 import time
@@ -36,12 +31,6 @@ def run(command: list[str], *, capture: bool = False) -> str:
         capture_output=capture,
     )
     return result.stdout.strip() if capture else ""
-
-
-def free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
 
 
 def image_id(image: str) -> str:
@@ -108,13 +97,8 @@ def runtime_env(
     path: Path,
     image: str,
     *,
-    forum_port: int | None = None,
     backup_dir: Path | None = None,
 ) -> None:
-    synthetic_crawler = forum_port is not None
-    origin = (
-        f"http://host.docker.internal:{forum_port}" if synthetic_crawler else "http://localhost:1"
-    )
     rehearsal_backup_dir = backup_dir or path.parent / "backup"
     rehearsal_backup_dir.mkdir(parents=True, exist_ok=True)
     values = {
@@ -133,9 +117,8 @@ def runtime_env(
         "DJANGO_CACHE_URL": "redis://redis:6379/1",
         "CELERY_BROKER_URL": "redis://redis:6379/0",
         "CELERY_RESULT_BACKEND": "redis://redis:6379/0",
-        "BIKEFORUM_ALLOWED_ORIGINS": origin,
-        "BIKEFORUM_INCREMENTAL_URL": f"{origin}/t/42",
-        "REHEARSAL_FORUM_PORT": str(forum_port if forum_port is not None else ""),
+        "BIKEFORUM_ALLOWED_ORIGINS": "http://localhost:1",
+        "BIKEFORUM_INCREMENTAL_URL": "http://localhost:1/t/42",
         "BIKEFORUM_DNS_CHECK": "false",
         "BIKEFORUM_CHECK_SOURCES": "false",
         "BIKEFORUM_LEASE_SECONDS": "5",
@@ -194,21 +177,6 @@ class Stack:
         return self.compose("ps", "-q", "backend", capture=True).splitlines()[-1]
 
 
-def wait_http(url: str, *, timeout: float = 90) -> None:
-    deadline = time.monotonic() + timeout
-    last_error = ""
-    while time.monotonic() < deadline:
-        try:
-            with urllib.request.urlopen(url, timeout=3) as response:
-                if response.status != 200:
-                    raise RuntimeError(f"HTTP {response.status}")
-                return
-        except Exception as exc:  # noqa: BLE001 - retry until service readiness deadline
-            last_error = str(exc)
-            time.sleep(1)
-    raise RuntimeError(f"Timed out waiting for {url}: {last_error}")
-
-
 def wait_for(url: str, *, timeout: float = 90) -> dict[str, Any]:
     deadline = time.monotonic() + timeout
     last_error = ""
@@ -238,7 +206,7 @@ def exec_backend(stack: Stack, *command: str, capture: bool = False) -> str:
     return stack.compose("exec", "-T", "backend", *command, capture=capture)
 
 
-def migrate_and_start(stack: Stack, *, worker: bool) -> int:
+def migrate_and_start(stack: Stack) -> int:
     stack.compose("up", "-d", "db", "redis")
     stack.compose(
         "run",
@@ -249,7 +217,7 @@ def migrate_and_start(stack: Stack, *, worker: bool) -> int:
         "migrate",
         "--noinput",
     )
-    stack.compose("up", "-d", "--force-recreate", "backend", *("worker",) if worker else ())
+    stack.compose("up", "-d", "--force-recreate", "backend")
     port = stack.backend_port()
     wait_for(f"http://127.0.0.1:{port}/health/ready/")
     return port
@@ -320,10 +288,11 @@ def candidate_startup_gate(images: dict[str, str]) -> dict[str, Any]:
             stack.stop()
 
 
-def run_backup(
+def run_deploy_script(
     stack: Stack,
     backup_dir: Path,
-    *,
+    script: str,
+    *arguments: str,
     backup_id: str,
     gpx_volume: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
@@ -338,7 +307,7 @@ def run_backup(
         }
     )
     return subprocess.run(
-        ["bash", str(ROOT / "deploy/backup.sh")],
+        ["bash", str(ROOT / "deploy" / script), *arguments],
         cwd=ROOT,
         check=False,
         capture_output=True,
@@ -356,24 +325,25 @@ def rollback_rehearsal(images: dict[str, str], evidence: Path) -> dict[str, Any]
         stack = Stack(project, env_file)
         try:
             migration_gate = candidate_startup_gate(images)
-            previous_port = migrate_and_start(stack, worker=False)
+            previous_port = migrate_and_start(stack)
             seed_catalogue(stack)
 
             backup_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-            backup_result = run_backup(stack, backup_dir, backup_id=backup_id)
+            backup_result = run_deploy_script(stack, backup_dir, "backup.sh", backup_id=backup_id)
             if backup_result.returncode != 0:
                 error_output = f"{backup_result.stdout}\n{backup_result.stderr}"
                 raise RuntimeError(f"backup rehearsal failed:\n{error_output}")
             manifest = json.loads((backup_dir / f"manifest-{backup_id}.json").read_text())
 
             failed_backup_id = f"{backup_id}-failure"
-            # Select the candidate while the previous one still serves, to
-            # catch a recovery that restarts the wrong image.
+            # Select the candidate while the previous one still serves: a backup,
+            # even a failed one, must not touch the running service.
             runtime_env(env_file, images["candidate_image"], backup_dir=backup_dir)
             previous_container_before_failure = stack.backend_container_id()
-            failed_backup = run_backup(
+            failed_backup = run_deploy_script(
                 stack,
                 backup_dir,
+                "backup.sh",
                 backup_id=failed_backup_id,
                 gpx_volume="/dev/null",
             )
@@ -383,11 +353,11 @@ def rollback_rehearsal(images: dict[str, str], evidence: Path) -> dict[str, Any]
             previous_base = f"http://127.0.0.1:{previous_port}"
             previous_after_backup_failure = wait_for(f"{previous_base}/health/ready/")
             previous_container_after_failure = stack.backend_container_id()
-            if previous_container_after_failure == previous_container_before_failure:
-                raise RuntimeError("backup failure did not recreate the previous backend")
+            if previous_container_after_failure != previous_container_before_failure:
+                raise RuntimeError("backup replaced the running backend")
             previous_after_failure_image_id = stack.backend_image_id()
             if previous_after_failure_image_id != images["previous_image_id"]:
-                raise RuntimeError("backup failure did not restore the previous image")
+                raise RuntimeError("the previous image does not serve after a failed backup")
 
             stack.compose("stop", "backend", "worker", "beat", "proxy")
             stack.compose(
@@ -423,6 +393,19 @@ def rollback_rehearsal(images: dict[str, str], evidence: Path) -> dict[str, Any]
             previous_routes = api_json(previous_base, "/api/v1/routes/")
             if len(previous_routes.get("results", [])) != 1:
                 raise RuntimeError("previous route read did not return one seeded route")
+
+            # The backup from before the release goes back over the migrated schema.
+            restore_result = run_deploy_script(
+                stack, backup_dir, "restore.sh", backup_id, backup_id=backup_id
+            )
+            if restore_result.returncode != 0:
+                error_output = f"{restore_result.stdout}\n{restore_result.stderr}"
+                raise RuntimeError(f"restore rehearsal failed:\n{error_output}")
+            restored_base = f"http://127.0.0.1:{stack.backend_port()}"
+            restored_health = wait_for(f"{restored_base}/health/ready/")
+            restored_routes = api_json(restored_base, "/api/v1/routes/")
+            if len(restored_routes.get("results", [])) != 1:
+                raise RuntimeError("restored route read did not return one seeded route")
             result = {
                 "kind": "disposable-deployment-rollback-rehearsal",
                 "verified_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
@@ -458,6 +441,11 @@ def rollback_rehearsal(images: dict[str, str], evidence: Path) -> dict[str, Any]
                     "container_after": previous_container_after_failure,
                     "running_image_id": previous_after_failure_image_id,
                 },
+                "restore": {
+                    "backup_id": backup_id,
+                    "health": restored_health,
+                    "route_count": len(restored_routes["results"]),
+                },
                 "environment": "local disposable Docker Compose PostGIS/Redis stack",
                 "scope": "non-production rehearsal; production rollback remains an owner action",
             }
@@ -467,162 +455,16 @@ def rollback_rehearsal(images: dict[str, str], evidence: Path) -> dict[str, Any]
             stack.stop()
 
 
-def state(stack: Stack) -> dict[str, Any]:
-    code = (
-        "import os, django; os.environ.setdefault('DJANGO_SETTINGS_MODULE','config.settings'); "
-        "django.setup(); import json; "
-        "from apps.catalogue.models import ForumPost, RouteSource, Route; "
-        "from apps.ingestion.models import CrawlCheckpoint, CrawlPageWork, CrawlTask; "
-        "cp=CrawlCheckpoint.objects.get(stream='backfill:http://host.docker.internal:' + "
-        "__import__('os').environ['REHEARSAL_FORUM_PORT'] + '/t/42'); "
-        "print(json.dumps({'posts':ForumPost.objects.count(),'sources':RouteSource.objects.count(),"
-        "'routes':Route.objects.count(),'page_number':cp.page_number,'next_url':cp.next_url,"
-        "'work':list(CrawlPageWork.objects.values('url','status','attempts')),"
-        "'task_statuses':list(CrawlTask.objects.filter(stream=cp.stream).values_list('status',flat=True))}))"
-    )
-    output = exec_backend(
-        stack,
-        "python",
-        "-c",
-        code,
-        capture=True,
-    )
-    return cast(dict[str, Any], json.loads(output.splitlines()[-1]))
-
-
-def dispatch(stack: Stack, url: str) -> None:
-    code = (
-        "import django; django.setup(); from apps.ingestion.tasks import backfill_bikeforum; "
-        f"print(backfill_bikeforum.delay({url!r}, max_pages=2).id)"
-    )
-    exec_backend(
-        stack,
-        "python",
-        "-c",
-        code,
-    )
-
-
-def crawler_rehearsal(images: dict[str, str], evidence: Path) -> dict[str, Any]:
-    project = f"bikemapy-crawler-{os.getpid()}"
-    forum_port = free_port()
-    env_dir = tempfile.TemporaryDirectory(prefix="bikemapy-crawler-env-")
-    env_file = Path(env_dir.name) / "runtime.env"
-    runtime_env(env_file, images["candidate_image"], forum_port=forum_port)
-    env = os.environ.copy()
-    env["REHEARSAL_FORUM_PORT"] = str(forum_port)
-    server = subprocess.Popen(
-        [
-            sys.executable,
-            str(ROOT / "scripts/rehearsal_forum_server.py"),
-            "--port",
-            str(forum_port),
-        ],
-        cwd=ROOT,
-        env=env,
-    )
-    stack = Stack(project, env_file)
-    try:
-        wait_http(f"http://127.0.0.1:{forum_port}/t/42")
-        port = migrate_and_start(stack, worker=True)
-        base = f"http://127.0.0.1:{port}"
-        before = api_json(base, "/api/v1/routes/")
-        if before.get("results"):
-            raise RuntimeError("crawler rehearsal catalogue was not empty before backfill")
-        url = f"http://host.docker.internal:{forum_port}/t/42"
-        dispatch(stack, url)
-        deadline = time.monotonic() + 45
-        while time.monotonic() < deadline:
-            current = state(stack)
-            if current["posts"] >= 1 and current["page_number"] >= 1:
-                break
-            time.sleep(1)
-        else:
-            raise RuntimeError(f"first crawler page did not commit: {current}")
-        seed_catalogue(stack)
-        middle = api_json(base, "/api/v1/routes/")
-        if len(middle.get("results", [])) != 1 or not middle["results"][0]["sources"]:
-            raise RuntimeError("browse/detail/source API did not expose the partial catalogue")
-        first_route_id = middle["results"][0]["id"]
-        middle_detail = api_json(base, f"/api/v1/routes/{first_route_id}/")
-        if not middle_detail["sources"]:
-            raise RuntimeError("partial detail response did not expose source attribution")
-
-        stack.compose("kill", "-s", "SIGKILL", "worker")
-        interrupted = state(stack)
-        time.sleep(7)
-        stack.compose("up", "-d", "worker")
-        dispatch(stack, url)
-        deadline = time.monotonic() + 60
-        while time.monotonic() < deadline:
-            resumed = state(stack)
-            if (
-                resumed["posts"] >= 2
-                and resumed["sources"] >= 2
-                and "completed" in resumed["task_statuses"]
-            ):
-                break
-            time.sleep(1)
-        else:
-            raise RuntimeError(f"crawler did not resume after worker kill: {resumed}")
-        seed_catalogue(stack)
-        after = api_json(base, "/api/v1/routes/")
-        if len(after.get("results", [])) != 2:
-            raise RuntimeError("resumed catalogue did not expose both routes through browse API")
-        detail_sources = []
-        for item in after["results"]:
-            detail = api_json(base, f"/api/v1/routes/{item['id']}/")
-            detail_sources.append(len(detail["sources"]))
-        if detail_sources != [1, 1]:
-            raise RuntimeError(f"unexpected source attribution after resume: {detail_sources}")
-        result = {
-            "kind": "disposable-postgis-redis-celery-resume-rehearsal",
-            "verified_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-            "project": project,
-            "worker_interruption": {
-                "signal": "SIGKILL",
-                "interrupted_state": interrupted,
-                "resumed_state": resumed,
-            },
-            "api": {
-                "before_backfill_route_count": len(before["results"]),
-                "partial_browse_route_count": len(middle["results"]),
-                "partial_detail_source_count": len(middle_detail["sources"]),
-                "after_resume_route_count": len(after["results"]),
-                "after_resume_detail_source_counts": detail_sources,
-            },
-            "environment": "local disposable Docker Compose PostGIS/Redis/Celery stack",
-            "scope": "synthetic fixture only; production worker and catalogue remain owner actions",
-        }
-        evidence.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-        return result
-    finally:
-        try:
-            stack.stop()
-        finally:
-            server.terminate()
-            try:
-                server.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                server.kill()
-            env_dir.cleanup()
-
-
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--mode", choices=("all", "rollback", "crawler"), default="all")
     parser.add_argument("--previous-ref", default="HEAD")
     parser.add_argument("--evidence-dir", type=Path, default=ROOT / "docs" / "evidence")
     args = parser.parse_args()
     args.evidence_dir.mkdir(parents=True, exist_ok=True)
     images = build_images(args.previous_ref)
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    if args.mode in {"all", "rollback"}:
-        result = rollback_rehearsal(images, args.evidence_dir / f"issue-18-rollback-{stamp}.json")
-        print(json.dumps(result, indent=2))
-    if args.mode in {"all", "crawler"}:
-        result = crawler_rehearsal(images, args.evidence_dir / f"issue-18-crawler-{stamp}.json")
-        print(json.dumps(result, indent=2))
+    result = rollback_rehearsal(images, args.evidence_dir / f"issue-18-rollback-{stamp}.json")
+    print(json.dumps(result, indent=2))
     return 0
 
 

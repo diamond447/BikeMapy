@@ -15,6 +15,7 @@ export function useReportDisabled(
   void _copy
   void _enabled
   const messageNode = useRef<HTMLTextAreaElement>(null)
+  const thanksNode = useRef<HTMLParagraphElement>(null)
   const triggerNode = useRef<HTMLButtonElement>(null)
   const dialogNode = useRef<HTMLElement>(null)
   const submitNode = useRef<HTMLButtonElement>(null)
@@ -32,7 +33,9 @@ export function useReportDisabled(
       outcome: 'idle' as const,
       error: null,
       configured: false,
+      blocked: false,
       messageNode,
+      thanksNode,
       dialogNode,
       turnstileNode,
       submitNode,

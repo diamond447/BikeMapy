@@ -6,11 +6,13 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.test import Client, override_settings
 from django.utils import timezone
 
-from apps.catalogue.models import ForumPost, ForumThread, Route, RouteSource
+from apps.catalogue.models import ForumPost, ForumThread, ProcessingStatus, Route, RouteSource
+from apps.catalogue.services import mark_source_unavailable
 from apps.ingestion.crawler import (
     FetchedPage,
     PageFetcher,
@@ -256,3 +258,57 @@ def test_stale_expiration_fences_late_completion() -> None:
     assert result["status"] == ExtractionStatus.FAILED
     assert attempt.status == ExtractionStatus.FAILED
     assert source.versions.count() == 0
+
+
+def _failed_out(index: int) -> RouteSource:
+    """A source whose automatic attempts are used up."""
+
+    source = RouteSource.objects.create(
+        route=Route.objects.create(),
+        mapy_url=f"https://mapy.com/s/failed{index}",
+        processing_status=ProcessingStatus.FAILED,
+    )
+    for number in range(1, 4):
+        ExtractionAttempt.objects.create(
+            source=source,
+            source_url=source.mapy_url,
+            status=ExtractionStatus.FAILED,
+            attempt_number=number,
+        )
+    return source
+
+
+def test_sources_out_of_attempts_do_not_block_the_retry_of_others(
+    django_capture_on_commit_callbacks: Any,
+) -> None:
+    for index in range(3):
+        _failed_out(index)
+    waiting = make_source()
+
+    with patch("apps.ingestion.tasks.extract_gpx_route.delay"):
+        with django_capture_on_commit_callbacks(execute=True):
+            result = reconcile_extraction_queue(limit=3)
+
+    assert result["queued"] == 1
+    assert ExtractionAttempt.objects.filter(source=waiting).exists()
+
+
+def test_one_failed_link_check_does_not_lose_the_route(
+    django_capture_on_commit_callbacks: Any,
+) -> None:
+    source = make_source()
+    mark_source_unavailable(source, error="source DNS failed")
+
+    with patch("apps.ingestion.tasks.extract_gpx_route.delay"):
+        with django_capture_on_commit_callbacks(execute=True):
+            reconcile_extraction_queue()
+
+    assert ExtractionAttempt.objects.filter(source=source).exists()
+
+
+def test_source_the_owner_marked_unavailable_is_not_downloaded() -> None:
+    source = make_source()
+    owner = get_user_model().objects.create_user("owner")
+    mark_source_unavailable(source, actor=owner, reason="The author deleted the route.")
+
+    assert dispatch_source_extraction(source.pk) is None

@@ -24,8 +24,7 @@ describe('discovery URL state', () => {
     localStorage.setItem(
       STORAGE_KEY,
       JSON.stringify({
-        filters: { search: 'private' },
-        routeId: 'route-1',
+        filters: { search: 'private', author: 'Jana', max_distance_m: '60000' },
         view: { longitude: 1 },
       }),
     )
@@ -38,8 +37,10 @@ describe('discovery URL state', () => {
     )
     window.history.replaceState({}, '', '/')
     const restored = parseState()
-    expect(restored.filters.search).toBe('private')
-    // Filters come back, a route opens only from a link.
+    // Ranges come back; an old text search does not, and a route opens only from a link.
+    expect(restored.filters.max_distance_m).toBe('60000')
+    expect(restored.filters.search).toBe('')
+    expect(restored.filters.author).toBe('')
     expect(restored.routeId).toBeNull()
   })
 
@@ -87,5 +88,18 @@ describe('discovery URL state', () => {
     expect(window.location.search).toContain('route=route-1')
     expect(window.location.search).toContain('slug=forest-loop')
     expect(window.location.search).toContain('inview=0')
+  })
+
+  it('keeps an open thread in the URL, with its title only in the history entry', () => {
+    const view = { longitude: 16.6, latitude: 49.2, zoom: 8 }
+    const thread = { id: 7, title: 'MTB Brnensko', url: 'https://f.test/7' }
+    writeUrl(INITIAL_FILTERS, view, null, 'push', true, null, thread, 1)
+    expect(window.location.search).toContain('thread=7')
+    expect(parseState().thread).toEqual(thread)
+    // The same link opened by someone else.
+    window.history.replaceState({}, '', window.location.href)
+    expect(parseState().thread).toEqual({ id: 7, title: '', url: '' })
+    window.history.replaceState({}, '', '/?thread=seven')
+    expect(parseState().thread).toBeNull()
   })
 })

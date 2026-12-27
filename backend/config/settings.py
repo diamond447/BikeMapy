@@ -8,7 +8,6 @@ from typing import Any
 from django.core.exceptions import ImproperlyConfigured
 
 from .logging import LOGGING as LOGGING_CONFIG_VALUE
-from .observability import init_sentry
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 
@@ -346,13 +345,18 @@ CELERY_BEAT_SCHEDULE = {
         "task": "bikemapy.ingestion.incremental_bikeforum_crawl",
         "schedule": 86400,
     },
+    # Threads the owner added on the Pipeline page; runs with CRAWLER_ENABLED=false too.
+    "import-requested-threads": {
+        "task": "bikemapy.ingestion.import_requested_threads",
+        "schedule": 300,
+    },
     "reconcile-route-extractions": {
         "task": "bikemapy.ingestion.reconcile_extractions",
         "schedule": 900,
     },
-    "reconcile-orphan-gpx": {
-        "task": "bikemapy.ingestion.reconcile_orphan_gpx",
-        "schedule": 900,
+    "delete-unreferenced-gpx": {
+        "task": "bikemapy.ingestion.delete_unreferenced_gpx",
+        "schedule": 86400,
     },
     "retry-route-payload-deletions": {
         "task": "bikemapy.ingestion.retry_payload_deletions",
@@ -459,26 +463,9 @@ GPX_DNS_CHECK = env_bool("GPX_DNS_CHECK", True)
 GPX_MAX_ATTEMPTS = int(os.getenv("GPX_MAX_ATTEMPTS", "3"))
 GPX_DISPATCH_TIMEOUT = int(os.getenv("GPX_DISPATCH_TIMEOUT", "900"))
 GPX_PROCESSING_TIMEOUT = int(os.getenv("GPX_PROCESSING_TIMEOUT", "1800"))
-# After the last attempt an orphan cleanup is kept as exhausted, not retried.
-GPX_ORPHAN_CLEANUP_MAX_ATTEMPTS = int(os.getenv("GPX_ORPHAN_CLEANUP_MAX_ATTEMPTS", "5"))
-GPX_ORPHAN_CLEANUP_RETRY_BASE_SECONDS = int(
-    os.getenv("GPX_ORPHAN_CLEANUP_RETRY_BASE_SECONDS", "60")
-)
-GPX_ORPHAN_CLEANUP_RETRY_MAX_SECONDS = int(
-    os.getenv("GPX_ORPHAN_CLEANUP_RETRY_MAX_SECONDS", "3600")
-)
-GPX_ORPHAN_CLEANUP_LEASE_SECONDS = int(os.getenv("GPX_ORPHAN_CLEANUP_LEASE_SECONDS", "900"))
 # Set behind Nginx to hand downloads off with X-Accel-Redirect.
 GPX_INTERNAL_REDIRECT = env_bool("GPX_INTERNAL_REDIRECT", False)
 
-# Must match the retention configured in the Sentry project (privacy notice).
-SENTRY_DSN = os.getenv("SENTRY_DSN", "")
-SENTRY_ENVIRONMENT = os.getenv("SENTRY_ENVIRONMENT", "production")
-SENTRY_TRACES_SAMPLE_RATE = float(os.getenv("SENTRY_TRACES_SAMPLE_RATE", "0"))
-SENTRY_RETENTION_DAYS = int(os.getenv("SENTRY_RETENTION_DAYS", "30"))
-if SENTRY_RETENTION_DAYS != 30:
-    raise ValueError("SENTRY_RETENTION_DAYS must remain exactly 30 days")
-init_sentry()
 
 ROUTE_SIMILARITY_SAMPLE_POINTS = int(os.getenv("ROUTE_SIMILARITY_SAMPLE_POINTS", "64"))
 ROUTE_SIMILARITY_GPS_TOLERANCE_M = float(os.getenv("ROUTE_SIMILARITY_GPS_TOLERANCE_M", "30"))
@@ -513,6 +500,8 @@ SPATIAL_QUERY_CACHE_TTL = int(os.getenv("SPATIAL_QUERY_CACHE_TTL", "60"))
 # The static route map (apps.catalogue.snapshot): nginx serves this directory at
 # /snapshot/; in production it is the route_snapshot volume (/app/snapshot).
 ROUTE_SNAPSHOT_DIR = Path(os.getenv("ROUTE_SNAPSHOT_DIR", str(BASE_DIR / "snapshot")))
+# Shared with deploy/publish-static-catalogue.sh (apps.catalogue.publishing).
+CATALOGUE_PUBLISH_DIR = Path(os.getenv("CATALOGUE_PUBLISH_DIR", str(BASE_DIR / "publish")))
 # Tiles up to this zoom; closer views scale the last ones up.
 ROUTE_SNAPSHOT_MAX_ZOOM = int(os.getenv("ROUTE_SNAPSHOT_MAX_ZOOM", "14"))
 # Versions kept on disk, the current one included, for pages that loaded an older one.

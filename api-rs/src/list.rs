@@ -56,7 +56,7 @@ fn page_query(request: &Request, limit: i64, offset: i64) -> QueryBuilder<'_, Po
         .push(")) DESC, ");
     } else if let Some((longitude, latitude)) = request.near {
         // `with_nearness`: planar distance in degrees, enough to order by.
-        sql.push("ST_Distance(v.simplified_geometry, ST_SetSRID(ST_MakePoint(")
+        sql.push("ST_Distance(v.normalized_geometry, ST_SetSRID(ST_MakePoint(")
             .push_bind(longitude)
             .push(", ")
             .push_bind(latitude)

@@ -41,8 +41,8 @@ has:
   DRF answers with another renderer or 406;
 - more than 1000 query parameters (`DATA_UPLOAD_MAX_NUMBER_FIELDS`);
 - numbers only Python reads (`1_000`, non-ASCII digits, a value too large for
-  a float), numbers PostgreSQL's numeric overflows on (`1e-17000`), NUL
-  characters, and searches over 200 characters;
+  a float), numbers PostgreSQL's numeric overflows on (`1e-17000`) and NUL
+  characters;
 - a path the router does not know, such as one nginx matched decoded
   (`/api/v1/%72outes/`).
 

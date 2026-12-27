@@ -160,10 +160,6 @@ test('captures the desktop map-first discovery state with overlap controls', asy
   const nextTitle = await page.locator('.route-detail h2').textContent()
   expect(['South Moravia ridge ride', 'Brno reservoir ridge ride']).toContain(nextTitle)
   expect(nextTitle).not.toBe(initialTitle)
-  await page.screenshot({
-    path: 'test-results/issue-10-screenshots/issue-10-desktop.png',
-    animations: 'disabled',
-  })
 })
 
 test('captures unobscured mobile selection and the return-to-list flow', async ({ page }) => {
@@ -182,10 +178,6 @@ test('captures unobscured mobile selection and the return-to-list flow', async (
   expect(detailBox?.x).toBe(0)
   expect(detailBox?.width).toBeGreaterThan(0)
   expect((detailBox?.x ?? 0) + (detailBox?.width ?? 0)).toBeLessThanOrEqual(390)
-  await page.screenshot({
-    path: 'test-results/issue-10-screenshots/issue-10-mobile.png',
-    animations: 'disabled',
-  })
 
   await page.getByRole('button', { name: /back to results/i }).click()
   await expect(page.locator('.route-sheet .route-detail')).toHaveCount(0)
@@ -242,19 +234,13 @@ test('the phone sheet follows a drag and the route detail folds without closing'
   await expect(position).toHaveAttribute('data-position', 'half')
   await page.getByRole('button', { name: /south moravia ridge ride/i }).click()
   await expect(page.locator('.route-sheet .route-detail h2')).toBeVisible()
-  await page.screenshot({
-    path: 'test-results/issue-10-screenshots/mobile-detail-open.png',
-    animations: 'disabled',
-  })
   // Pull the detail down: the route stays selected and on the map.
   await drag('.route-detail .sheet-handle', 600)
   await expect(position).toHaveAttribute('data-position', 'collapsed')
   await expect(page.locator('.route-sheet .route-detail .back-results')).toBeVisible()
   await expect(page).toHaveURL(/route=/)
-  await page.screenshot({
-    path: 'test-results/issue-10-screenshots/mobile-detail-folded.png',
-    animations: 'disabled',
-  })
+  // The sheet ignores clicks for 400 ms after a drag (useSheetDrag).
+  await page.waitForTimeout(500)
   await page.getByRole('button', { name: /expand panel/i }).click()
   await expect(position).toHaveAttribute('data-position', 'half')
 })

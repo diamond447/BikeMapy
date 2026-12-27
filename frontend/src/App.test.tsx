@@ -1,14 +1,18 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const { MockMap } = vi.hoisted(() => {
   class MockMap {
     static last: MockMap | undefined
+    /** The base map's tiles never load, so the map never goes idle. */
+    static baseTilesHang = false
     sources: Record<string, { setData: ReturnType<typeof vi.fn> }> = {}
     layers = new Set<string>()
     handlers: Record<string, (event?: never) => void> = {}
     loadListeners = 0
+    /** Layers a filter was set on while they were not on the map: MapLibre reports an error. */
+    missingLayers: string[] = []
     features: Array<{ id?: number; source?: string; properties: { routeId?: string } }> = []
     layerOrder: Array<{ id: string; before?: string }> = []
     filters: Record<string, unknown> = {}
@@ -18,14 +22,15 @@ const { MockMap } = vi.hoisted(() => {
     }
     on(event: string, handler: (event?: never) => void) {
       this.handlers[event] = handler
-      // Later load listeners fire a little later, as on a busy machine: nothing may depend
+      // Later style.load listeners fire a little later, as on a busy machine: nothing may depend
       // on two of them running in the same tick.
-      if (event === 'load') setTimeout(handler, this.loadListeners++ === 0 ? 0 : 30)
+      if (event === 'style.load') setTimeout(handler, this.loadListeners++ === 0 ? 0 : 30)
+      if (event === 'render') setTimeout(handler, 0)
       return this
     }
     once(event: string, handler: (event?: never) => void) {
       this.on(event, handler)
-      if (event === 'idle') setTimeout(handler, 0)
+      if (event === 'idle' && !MockMap.baseTilesHang) setTimeout(handler, 0)
       return this
     }
     addControl() {
@@ -44,7 +49,11 @@ const { MockMap } = vi.hoisted(() => {
       return this
     }
     removeLayer(id: string) {
+      delete this.filters[id]
       this.layers.delete(id)
+    }
+    isSourceLoaded(id: string) {
+      return Boolean(this.sources[id])
     }
     removeSource(id: string) {
       delete this.sources[id]
@@ -53,6 +62,10 @@ const { MockMap } = vi.hoisted(() => {
       return this
     }
     setFilter(id: string, filter: unknown) {
+      if (!this.layers.has(id)) {
+        this.missingLayers.push(id)
+        return
+      }
       this.filters[id] = filter
     }
     getLayer(id: string) {
@@ -86,10 +99,16 @@ const { MockMap } = vi.hoisted(() => {
   }
   return { MockMap }
 })
+const failLocation = vi.hoisted(() => ({ current: () => {} }))
 vi.mock('maplibre-gl', () => ({
   Map: MockMap,
   AttributionControl: class {},
   NavigationControl: class {},
+  GeolocateControl: class {
+    on(_event: string, listener: () => void) {
+      failLocation.current = listener
+    }
+  },
   setWorkerUrl: vi.fn(),
   addProtocol: vi.fn(),
 }))
@@ -295,6 +314,13 @@ describe('BikeMapy route discovery', () => {
     ).toBeInTheDocument()
     expect(screen.getByRole('region', { name: /route map/i })).toBeInTheDocument()
     expect(screen.getByRole('searchbox', { name: /search routes/i })).toBeInTheDocument()
+  })
+
+  it('says when the position does not come', async () => {
+    render(<App />)
+    await waitFor(() => expect(MockMap.last).toBeTruthy())
+    act(() => failLocation.current())
+    expect(screen.getByText('Your location is not available')).toBeInTheDocument()
   })
 
   it('exposes legal documents, independence notice, and map attribution in the footer', () => {
@@ -943,14 +969,42 @@ describe('BikeMapy route discovery', () => {
       expect(saved).toEqual(
         expect.objectContaining({
           filters: expect.any(Object),
-          routeId: null,
           viewportOnly: true,
         }),
       )
       expect(saved).not.toHaveProperty('view')
+      expect(saved).not.toHaveProperty('routeId')
     })
     expect(window.location.search).toContain('lng=16.6000')
     expect(window.location.search).toContain('lat=49.2000')
+  })
+
+  it("does not save the filters of someone else's link until the visitor changes them", async () => {
+    window.history.replaceState({}, '', '/?dmin=80000')
+    render(<App />)
+    await waitFor(() => expect(window.location.search).toContain('lng='))
+    expect(localStorage.getItem(STORAGE_KEY)).toBeNull()
+    fireEvent.change(screen.getByLabelText('Distance to (km)'), { target: { value: '9' } })
+    await waitFor(() => {
+      const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}')
+      expect(saved.filters?.max_distance_m).toBe('9000')
+    })
+  })
+
+  it('says that a removed route is gone instead of offering another try', async () => {
+    vi.restoreAllMocks()
+    const listed = mockApi(true).getMockImplementation()!
+    vi.spyOn(apiClient, 'GET').mockImplementation(((path: string, options?: unknown) =>
+      path.includes('{route_id}')
+        ? Promise.resolve({ data: undefined, error: {}, response: { status: 404 } })
+        : (listed as (...values: unknown[]) => unknown)(path, options)) as never)
+    window.history.replaceState({}, '', `/?route=${remoteRoute.id}`)
+    render(<App />)
+    expect(
+      await screen.findByRole('heading', { name: 'This route is no longer in the catalogue' }),
+    ).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /try again/i })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /back to results/i })).toBeInTheDocument()
   })
 
   it('resolves a selected route outside the current result page', async () => {
@@ -1077,22 +1131,51 @@ describe('BikeMapy route discovery', () => {
     window.history.replaceState({}, '', `/?route=${remoteRoute.id}`)
     render(<App />)
     expect(await screen.findByText(/route details are unavailable/i)).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /retry route details/i })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /retry geometry/i })).toBeInTheDocument()
 
     metadataOnline = true
-    await user.click(screen.getByRole('button', { name: /retry route details/i }))
+    geometryOnline = true
+    const geometryCalls = () =>
+      api.mock.calls.filter((call) => (call as [string])[0].includes('/geometry/')).length
+    const before = geometryCalls()
+    await user.click(screen.getByRole('button', { name: /^try again$/i }))
     expect(
       await screen.findByRole('heading', { name: /remote route outside page/i }),
     ).toBeInTheDocument()
+    await waitFor(() => expect(geometryCalls()).toBe(before + 1))
+    expect(screen.queryByRole('button', { name: /^try again$/i })).not.toBeInTheDocument()
+  })
 
-    geometryOnline = true
-    await user.click(screen.getByRole('button', { name: /retry geometry/i }))
+  it('opens a shared link on its route without loading the default view first', async () => {
+    vi.restoreAllMocks()
+    const api = mockApi(true)
+    const answer = api.getMockImplementation() as unknown as (
+      path: string,
+      options: unknown,
+    ) => unknown
+    let sendGeometry = () => {}
+    api.mockImplementation(((path: string, options: unknown) =>
+      path.includes('/geometry/')
+        ? new Promise((resolve) => {
+            sendGeometry = () => resolve(answer(path, options))
+          })
+        : answer(path, options)) as never)
+    const viewportCalls = () =>
+      api.mock.calls.filter((call) => String((call as unknown[])[0]).includes('/viewport/')).length
+    window.history.replaceState({}, '', `/?route=${route.id}`)
+    render(<App />)
     await waitFor(() =>
-      expect(api.mock.calls.some((call) => (call as [string])[0].includes('/geometry/'))).toBe(
-        true,
+      expect(document.querySelector('.map-canvas')).toHaveAttribute('data-map-ready', 'true'),
+    )
+    expect(viewportCalls()).toBe(0)
+
+    sendGeometry()
+    await waitFor(() =>
+      expect(MockMap.last?.fitBounds).toHaveBeenCalledWith(
+        expect.any(Array),
+        expect.objectContaining({ duration: 0 }),
       ),
     )
+    await waitFor(() => expect(viewportCalls()).toBeGreaterThan(0))
   })
 
   it('frames selected routes against open and collapsed mobile sheets', async () => {
@@ -1199,7 +1282,83 @@ describe('BikeMapy route discovery', () => {
     expect(
       await screen.findByRole('button', { name: /mtb brnensko iii: show 2 routes/i }),
     ).toBeInTheDocument()
+
+    // Back and forward move between the thread and the list instead of leaving the site.
+    window.history.forward()
+    expect(await screen.findByRole('heading', { name: 'MTB Brnensko III' })).toBeInTheDocument()
+    window.history.back()
+    expect(
+      await screen.findByRole('button', { name: /mtb brnensko iii: show 2 routes/i }),
+    ).toBeInTheDocument()
+    window.history.forward()
+    expect(await screen.findByRole('heading', { name: 'MTB Brnensko III' })).toBeInTheDocument()
     if (listBacked) vi.mocked(fetchThreadGroups).mockImplementation(listBacked)
+  })
+
+  it('offers matches outside the map view when the view holds none', async () => {
+    const listBacked = vi.mocked(fetchThreadGroups).getMockImplementation()
+    const group = (id: number, bounds: number[]) => ({
+      thread: { id, title: `Beskydy ${id}`, url: `https://f.test/${id}` },
+      route_count: 2,
+      min_distance_m: '8000.00',
+      max_distance_m: '31000.00',
+      bounds,
+      route: null,
+    })
+    vi.mocked(fetchThreadGroups).mockImplementation(async (query) => {
+      const results =
+        'west' in query
+          ? []
+          : [group(1, [18.1, 49.4, 18.4, 49.6]), group(2, [18.3, 49.3, 18.7, 49.5])]
+      return {
+        data: {
+          count: results.length,
+          next: null,
+          previous: null,
+          route_count: results.length * 2,
+          results,
+        },
+        error: undefined,
+      } as never
+    })
+    const user = userEvent.setup()
+    render(<App />)
+    expect(await screen.findByText('Nothing in this part of the map.')).toBeInTheDocument()
+    await user.click(screen.getAllByRole('button', { name: 'Show 4 routes' })[0])
+    expect(MockMap.last?.fitBounds).toHaveBeenCalledWith(
+      [
+        [18.1, 49.3],
+        [18.7, 49.6],
+      ],
+      expect.any(Object),
+    )
+    if (listBacked) vi.mocked(fetchThreadGroups).mockImplementation(listBacked)
+  })
+
+  it('moves the map to a town typed in the search', async () => {
+    const user = userEvent.setup()
+    render(<App />)
+    const search = screen.getByRole('searchbox')
+    await user.type(search, 'berou')
+    await user.click(await screen.findByRole('button', { name: 'Around Beroun' }))
+    expect(MockMap.last?.fitBounds).toHaveBeenCalledWith(
+      [
+        [expect.closeTo(13.87), expect.closeTo(49.83)],
+        [expect.closeTo(14.27), expect.closeTo(50.09)],
+      ],
+      expect.any(Object),
+    )
+    expect(search).toHaveValue('')
+    expect(screen.queryByRole('list', { name: 'Towns' })).not.toBeInTheDocument()
+
+    // Enter takes a whole name; a started one stays a text search.
+    await user.type(search, 'trutno')
+    await screen.findByRole('button', { name: 'Around Trutnov' })
+    await user.keyboard('{Enter}')
+    expect(search).toHaveValue('trutno')
+    await user.keyboard('v{Enter}')
+    expect(search).toHaveValue('')
+    expect(MockMap.last?.fitBounds).toHaveBeenCalledTimes(2)
   })
 
   it('persists state in a compact shareable URL', () => {
@@ -1291,6 +1450,90 @@ describe('BikeMapy route discovery', () => {
     await user.click(screen.getByRole('button', { name: /hide routes/i }))
     expect(screen.getByTestId('sheet-position')).toHaveAttribute('data-position', 'collapsed')
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: originalWidth })
+  })
+
+  it('reports the base map only when it stays empty, never the overlay', async () => {
+    vi.restoreAllMocks()
+    mockApi(true)
+    render(<App />)
+    await waitFor(() => expect(MockMap.last?.handlers.error).toBeDefined())
+    const { error, data } = MockMap.last!.handlers as Record<string, (event: unknown) => void>
+    const fail = (sourceId: string) => act(() => error({ sourceId, error: new Error('tile') }))
+    const message = () => screen.queryByText(/map tiles are unavailable/i)
+    for (let tile = 0; tile < 20; tile += 1) fail('cycling')
+    fail('osm')
+    expect(message()).not.toBeInTheDocument()
+    for (let tile = 0; tile < 3; tile += 1) fail('osm')
+    expect(message()).toBeInTheDocument()
+    act(() => data({ sourceId: 'browse-routes', tile: {} }))
+    expect(message()).toBeInTheDocument()
+    act(() => data({ sourceId: 'osm', tile: {} }))
+    expect(message()).not.toBeInTheDocument()
+  })
+
+  it('leaves the map alone when the sheet moves after the visitor zoomed into the route', async () => {
+    vi.restoreAllMocks()
+    mockApi(true)
+    const originalWidth = window.innerWidth
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 })
+    try {
+      const user = userEvent.setup()
+      render(<App />)
+      await user.click(await screen.findByRole('button', { name: /south ridge loop/i }))
+      const map = MockMap.last!
+      await waitFor(() => expect(map.fitBounds).toHaveBeenCalled())
+      const framed = map.fitBounds.mock.calls.length
+      await user.click(screen.getByRole('button', { name: /expand panel/i }))
+      expect(map.fitBounds.mock.calls.length).toBe(framed + 1)
+      const { movestart } = map.handlers as Record<string, (event: unknown) => void>
+      act(() => movestart({ originalEvent: {} }))
+      await user.click(screen.getByRole('button', { name: /collapse panel/i }))
+      expect(map.fitBounds.mock.calls.length).toBe(framed + 1)
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: originalWidth })
+    }
+  })
+
+  it('goes back to the list and the map view a route was opened from', async () => {
+    vi.restoreAllMocks()
+    mockApi(true)
+    const originalWidth = window.innerWidth
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 })
+    try {
+      const user = userEvent.setup()
+      render(<App />)
+      const sheet = screen.getByTestId('sheet-position')
+      const card = await screen.findByRole('button', { name: /south ridge loop/i })
+      await user.click(screen.getByRole('button', { name: /show routes/i }))
+      await user.click(screen.getByRole('button', { name: /expand routes/i }))
+      const map = MockMap.last!
+      const { moveend } = map.handlers
+      await user.click(card)
+      expect(sheet).toHaveAttribute('data-position', 'half')
+      map.getZoom = () => 13
+      act(() => moveend())
+      expect(window.location.search).toContain('z=13.00')
+      const jumpTo = map.jumpTo
+      jumpTo.mockClear()
+      await user.click(screen.getByRole('button', { name: /back to results/i }))
+      await waitFor(() => expect(sheet).toHaveAttribute('data-position', 'full'))
+      expect(jumpTo).toHaveBeenCalledTimes(1)
+      expect(window.location.search).toContain('z=7.50')
+      // Closing the detail leaves the map on the route.
+      await user.click(card)
+      const entries = window.history.length
+      map.getZoom = () => 12
+      act(() => moveend())
+      await user.click(screen.getByRole('button', { name: /close route details/i }))
+      await waitFor(() => expect(sheet).toHaveAttribute('data-position', 'collapsed'))
+      expect(jumpTo).toHaveBeenCalledTimes(1)
+      await waitFor(() => expect(window.location.search).toContain('z=12.00'))
+      // The closed routes left no entries behind: the next one takes the place of the last.
+      await user.click(card)
+      expect(window.history.length).toBe(entries)
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: originalWidth })
+    }
   })
 
   it('covers numeric filters, history navigation, and retry', async () => {
@@ -1404,6 +1647,35 @@ describe('BikeMapy route discovery', () => {
     expect(screen.getByText(/no report was submitted/i)).toBeInTheDocument()
   })
 
+  it('hands the link to the apps of a phone and copies it when that fails', async () => {
+    vi.restoreAllMocks()
+    mockApi(true)
+    const share = vi.fn().mockRejectedValueOnce(new DOMException('closed', 'AbortError'))
+    const matchMedia = window.matchMedia
+    Object.defineProperty(navigator, 'share', { value: share, configurable: true })
+    window.matchMedia = vi.fn((query: string) => ({
+      matches: query === '(pointer: coarse)',
+    })) as never
+    try {
+      const user = userEvent.setup()
+      render(<App />)
+      await user.click(await screen.findByRole('button', { name: /south ridge loop/i }))
+      const button = await screen.findByRole('button', { name: 'Share route' })
+      await user.click(button)
+      expect(share).toHaveBeenCalledWith({
+        title: 'South ridge loop',
+        url: expect.stringContaining('route='),
+      })
+      expect(button).toHaveTextContent('Share route')
+      share.mockRejectedValueOnce(new DOMException('no', 'NotAllowedError'))
+      await user.click(button)
+      expect(button).toHaveTextContent('Link copied')
+    } finally {
+      delete (navigator as { share?: unknown }).share
+      window.matchMedia = matchMedia
+    }
+  })
+
   it('submits a localized report and shows the review-queue outcome', async () => {
     vi.restoreAllMocks()
     mockApi(true)
@@ -1460,6 +1732,31 @@ describe('BikeMapy route discovery', () => {
     expect(JSON.parse(fetchMock.mock.calls[0][1].body as string).website).toBe(
       'https://bot.example',
     )
+  })
+
+  it('says when the security check is blocked and keeps the text for another try', async () => {
+    vi.restoreAllMocks()
+    vi.stubEnv('VITE_TURNSTILE_SITE_KEY', 'test-site-key')
+    mockApi(true)
+    vi.stubGlobal('turnstile', undefined)
+    const user = userEvent.setup()
+    render(<App />)
+    await user.click(await screen.findByRole('button', { name: /south ridge loop/i }))
+    await user.click(await screen.findByRole('button', { name: /report a problem/i }))
+    const first = document.querySelector('script[data-turnstile]')!
+    fireEvent.error(first)
+    const message = () => screen.getByRole('textbox', { name: /what should we check/i })
+    await user.type(message(), 'The route needs a review.')
+    await user.click(screen.getByRole('button', { name: /send report/i }))
+    expect(await screen.findByRole('alert')).toHaveTextContent(/did not load/i)
+
+    await user.keyboard('{Escape}')
+    await user.click(screen.getByRole('button', { name: /report a problem/i }))
+    expect(message()).toHaveValue('The route needs a review.')
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    const second = document.querySelectorAll('script[data-turnstile]')
+    expect(second).toHaveLength(1)
+    expect(second[0]).not.toBe(first)
   })
 
   it('resets consumed Turnstile tokens and allows a duplicate report retry', async () => {
@@ -1630,6 +1927,8 @@ describe('route snapshot', () => {
   const FIVE_KM = ['all', ['has', 'd'], ['>=', ['get', 'd'], 5000]]
 
   beforeEach(() => {
+    MockMap.last = undefined
+    MockMap.baseTilesHang = false
     localStorage.clear()
     window.history.replaceState({}, '', '/')
     vi.stubEnv('VITE_ROUTE_SNAPSHOT', 'true')
@@ -1682,6 +1981,32 @@ describe('route snapshot', () => {
     expect(viewportCalls()).toHaveLength(0)
   })
 
+  it('applies the filters to a newer snapshot on an open page', async () => {
+    vi.stubGlobal('fetch', snapshotFetch())
+    render(<App />)
+    await waitFor(() => expect(MockMap.last?.filters['snapshot-routes']).toEqual(FIVE_KM))
+    const newer = 'fedcba9876543210'
+    vi.stubGlobal(
+      'fetch',
+      snapshotFetch({
+        ok: true,
+        body: {
+          version: newer,
+          tiles: `v/${newer}/routes.pmtiles`,
+          ids: `v/${newer}/ids.json`,
+          routes: 2,
+        },
+      }),
+    )
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 11 * 60 * 1000)
+    document.dispatchEvent(new Event('visibilitychange'))
+    await waitFor(() =>
+      expect(document.querySelector('.map-canvas')).toHaveAttribute('data-map-snapshot', newer),
+    )
+    await waitFor(() => expect(MockMap.last?.filters['snapshot-routes']).toEqual(FIVE_KM))
+    expect(MockMap.last?.missingLayers).toEqual([])
+  })
+
   it('filters distance and ascent itself, without the viewport API', async () => {
     vi.stubGlobal('fetch', snapshotFetch())
     window.history.replaceState({}, '', '/?dmin=0&emax=800')
@@ -1711,6 +2036,7 @@ describe('route snapshot', () => {
   })
 
   it('asks the API while the snapshot is slow and keeps its lines until the snapshot draws', async () => {
+    MockMap.baseTilesHang = true
     let release = () => {}
     const fetchMock = snapshotFetch()
     vi.stubGlobal(
@@ -1747,7 +2073,7 @@ describe('route snapshot', () => {
     )
     release()
     await waitFor(() => expect(MockMap.last?.layout['snapshot-routes']?.visibility).toBe('visible'))
-    // Cleared once the snapshot's tiles are in (the map went idle).
+    // Cleared once the snapshot's tiles are in, though the base map's never come.
     await waitFor(() =>
       expect(lines).toHaveBeenLastCalledWith(expect.objectContaining({ features: [] })),
     )

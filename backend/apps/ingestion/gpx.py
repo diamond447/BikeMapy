@@ -11,10 +11,8 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
-from pathlib import PurePosixPath
 from typing import Any, Protocol
-from urllib.parse import urljoin, urlparse
-from uuid import uuid4
+from urllib.parse import urlparse
 from xml.etree.ElementTree import Element
 
 import httpx
@@ -23,23 +21,23 @@ from django.conf import settings
 from django.core.files.base import ContentFile
 from django.core.files.storage import default_storage
 from django.db import transaction
-from django.db.models import Q
-from django.db.models.functions import Coalesce
 from django.utils import timezone
 
 from apps.catalogue.deduplication import classify_version, normalize_geometry
 from apps.catalogue.models import LoopStatus, ProcessingStatus, RouteLifecycle, RouteVersion
-from apps.catalogue.services import approve_version, record_route_version
+from apps.catalogue.services import (
+    approve_version,
+    record_route_version,
+)
 
 from .models import (
     ExtractionAttempt,
     ExtractionStatus,
-    OrphanPayloadCleanup,
-    OrphanPayloadReconciliationState,
-    OrphanPayloadStatus,
 )
 
 logger = logging.getLogger(__name__)
+
+GPX_DIRECTORY = "gpx/routes"
 
 
 class GpxExtractionError(Exception):
@@ -180,7 +178,7 @@ def validate_gpx_content_type(content_type: str) -> None:
 
 
 class MapyGpxExporterAdapter:
-    """Adapter around ``mapy-gpx-exporter[frpc]`` with bounded retries."""
+    """Adapter around ``mapy-gpx-exporter`` with bounded retries."""
 
     def __init__(
         self,
@@ -247,7 +245,16 @@ class MapyGpxExporterAdapter:
         ) from last_error
 
 
-_REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
+def shares_route_variant(url: str) -> bool:
+    """Whether a link shares one of the alternatives Mapy.com offered, not the default."""
+
+    from mapy_gpx_exporter.resolver import resolve_short_link
+
+    client = _GuardedHttpClient(timeout=float(_setting("GPX_TIMEOUT", 30.0)), max_bytes=2**20)
+    try:
+        return bool(resolve_short_link(client, url).planner_options)
+    finally:
+        client.close()
 
 
 class _GuardedHttpClient:
@@ -302,12 +309,6 @@ class _GuardedHttpClient:
                     not in {"content-encoding", "content-length", "transfer-encoding"}
                 ]
             )
-            location = headers.get("location")
-            if location and response.status_code in _REDIRECT_STATUS_CODES:
-                # Mapy.com answers some short links with a path-only Location
-                # (/en/turisticka?...), which the exporter rejects; hand it the
-                # absolute URL. The next request validates it like any other.
-                headers["location"] = urljoin(str(url), location)
             bounded = httpx.Response(
                 response.status_code,
                 headers=headers,
@@ -403,6 +404,15 @@ def _optional_elevation(point: Element, namespace: str) -> float | None:
             return None
         return value if math.isfinite(value) else None
     return None
+
+
+def returns_to_start(gap_m: float, distance_m: float) -> bool:
+    """A loop may end at the other side of a car park, but not a tenth of its length away.
+
+    Migration 0012 repeats this rule for the versions imported before it.
+    """
+
+    return gap_m <= max(50.0, min(300.0, distance_m / 10))
 
 
 def _distance(a: tuple[float, float], b: tuple[float, float]) -> float:
@@ -506,6 +516,10 @@ def parse_gpx(
         coordinates.append([longitude, latitude])
         elevations.append(_optional_elevation(point, namespace))
 
+    if all(elevation == 0 for elevation in elevations):
+        # An export without elevations, not a route at sea level.
+        elevations = [None] * len(elevations)
+
     distance_m = sum(
         _distance((left[0], left[1]), (right[0], right[1]))
         for left, right in zip(coordinates, coordinates[1:], strict=False)
@@ -518,10 +532,12 @@ def parse_gpx(
     descent_m = -sum(delta for delta in elevation_deltas if delta < 0) if elevation_deltas else None
     loop_status = (
         LoopStatus.LOOP
-        if _distance(
-            (coordinates[0][0], coordinates[0][1]), (coordinates[-1][0], coordinates[-1][1])
+        if returns_to_start(
+            _distance(
+                (coordinates[0][0], coordinates[0][1]), (coordinates[-1][0], coordinates[-1][1])
+            ),
+            distance_m,
         )
-        <= 50
         else LoopStatus.POINT_TO_POINT
     )
     title = next(
@@ -747,14 +763,7 @@ def extract_gpx(
             existing = RouteVersion.objects.filter(source=source, checksum=checksum).first()
             storage_key = ""
             if existing is None and route.lifecycle == RouteLifecycle.PUBLISHED:
-                # The attempt ID keeps a stale orphan from deleting a later
-                # import with the same checksum.
-                filename = PurePosixPath(
-                    "gpx",
-                    "routes",
-                    str(source.route_id),
-                    f"{checksum}-{attempt.pk}.gpx",
-                ).as_posix()
+                filename = f"{GPX_DIRECTORY}/{source.route_id}/{checksum}-{attempt.pk}.gpx"
                 storage_key = default_storage.save(filename, ContentFile(exported.content))
                 saved_storage_key = storage_key
             version, created = record_route_version(
@@ -762,7 +771,6 @@ def extract_gpx(
                 checksum=checksum,
                 storage_key=storage_key,
                 normalized_geometry=normalize_geometry(parsed.geometry),
-                simplified_geometry=normalize_geometry(parsed.geometry),
                 distance_m=parsed.distance_m,
                 ascent_m=parsed.ascent_m,
                 descent_m=parsed.descent_m,
@@ -773,6 +781,7 @@ def extract_gpx(
             published = False
             duplicate = False
             explicit_decision = False
+            merged_into: str | None = None
             similarity_id: int | None = None
             similarity_evidence: dict[str, Any] = {}
             # Only new routes are classified, so a re-import never overrides a
@@ -793,19 +802,32 @@ def extract_gpx(
                         ]
                     ).exists()
                     if duplicate and not explicit_decision:
-                        from apps.catalogue.services import quarantine_route
-
-                        quarantine_route(
-                            route,
-                            reason="High-confidence spatial duplicate; awaiting moderation.",
-                            metadata={
-                                "relationship_id": relationship.pk,
-                                "similarity_evidence": similarity.evidence,
-                                "similarity_score": round(similarity.score, 4),
-                            },
+                        from apps.catalogue.services import (
+                            merge_imported_duplicate,
+                            quarantine_route,
                         )
+
+                        canonical = merge_imported_duplicate(
+                            version,
+                            relationship.route_b_id
+                            if relationship.route_a_id == route.pk
+                            else relationship.route_a_id,
+                        )
+                        if canonical is not None:
+                            merged_into = str(canonical.pk)
+                        else:
+                            quarantine_route(
+                                route,
+                                reason="High-confidence spatial duplicate; awaiting moderation.",
+                                metadata={
+                                    "relationship_id": relationship.pk,
+                                    "similarity_evidence": similarity.evidence,
+                                    "similarity_score": round(similarity.score, 4),
+                                },
+                            )
             if route.lifecycle == RouteLifecycle.PUBLISHED and (not duplicate or explicit_decision):
                 approve_version(version)
+                route.refresh_from_db()
                 published = True
             now = timezone.now()
             diagnostics.update(
@@ -814,6 +836,7 @@ def extract_gpx(
                     "created": created,
                     "published": published,
                     "duplicate": duplicate,
+                    "merged_into": merged_into,
                     "similarity_relationship_id": similarity_id,
                     "similarity_evidence": similarity_evidence,
                 }
@@ -853,259 +876,45 @@ def extract_gpx(
         if saved_storage_key:
             try:
                 default_storage.delete(saved_storage_key)
-            except Exception as cleanup_error:  # persist cleanup for a later retry
-                cleanup_message = str(cleanup_error)[:4000]
-                OrphanPayloadCleanup.objects.create(
-                    source_id=source_id,
-                    attempt_id=attempt.pk,
-                    storage_key=saved_storage_key,
-                    status=OrphanPayloadStatus.PENDING,
-                    last_error=cleanup_message,
-                )
-                diagnostics.update(
-                    {
-                        "orphan_storage_key": saved_storage_key,
-                        "cleanup_error": cleanup_message,
-                    }
-                )
+            except Exception:  # delete_unreferenced_payloads tries again
+                logger.warning("Could not delete %s", saved_storage_key, exc_info=True)
         return _failure(source_id, attempt.pk, exc, diagnostics=diagnostics)
 
 
-def _orphan_setting(name: str, default: int) -> int:
-    return int(getattr(settings, name, default))
+def delete_unreferenced_payloads(
+    *, older_than: timedelta = timedelta(days=30), force: bool = False
+) -> dict[str, int]:
+    """Delete stored GPX files no route version names, left by a failed or killed import."""
 
-
-def _orphan_result(orphan: OrphanPayloadCleanup, **extra: Any) -> dict[str, Any]:
-    return {"status": orphan.status, "orphan_id": orphan.pk, **extra}
-
-
-def _orphan_retry_delay(attempts: int) -> int:
-    base = max(0, _orphan_setting("GPX_ORPHAN_CLEANUP_RETRY_BASE_SECONDS", 60))
-    cap = max(base, _orphan_setting("GPX_ORPHAN_CLEANUP_RETRY_MAX_SECONDS", 3600))
-    delay = base
-    for _ in range(max(0, attempts - 1)):
-        if delay >= cap:
-            break
-        delay = min(cap, delay * 2)
-    return delay
-
-
-def _claim_orphan_payload(
-    orphan_id: int, *, respect_backoff: bool
-) -> tuple[str | None, str | None, dict[str, Any] | None]:
-    """Claim one cleanup row before doing external storage I/O."""
-
-    with transaction.atomic():
-        orphan = OrphanPayloadCleanup.objects.select_for_update().get(pk=orphan_id)
-        if orphan.status in [OrphanPayloadStatus.COMPLETED, OrphanPayloadStatus.EXHAUSTED]:
-            return None, None, _orphan_result(orphan)
-        now = timezone.now()
-        if orphan.claimed_until is not None and orphan.claimed_until > now:
-            return None, None, _orphan_result(orphan, claimed=True)
-        if respect_backoff and orphan.next_retry_at is not None and orphan.next_retry_at > now:
-            return None, None, _orphan_result(orphan, deferred=True)
-        max_attempts = max(1, _orphan_setting("GPX_ORPHAN_CLEANUP_MAX_ATTEMPTS", 5))
-        if orphan.attempts >= max_attempts:
-            orphan.status = OrphanPayloadStatus.EXHAUSTED
-            orphan.last_error = orphan.last_error or "Orphan payload cleanup retry limit exhausted."
-            orphan.next_retry_at = None
-            orphan.claim_token = ""
-            orphan.claimed_until = None
-            orphan.save(
-                update_fields=[
-                    "status",
-                    "last_error",
-                    "next_retry_at",
-                    "claim_token",
-                    "claimed_until",
-                ]
-            )
-            return None, None, _orphan_result(orphan)
-        token = uuid4().hex
-        orphan.attempts += 1
-        orphan.last_attempt_at = now
-        orphan.claim_token = token
-        orphan.claimed_until = now + timedelta(
-            seconds=max(1, _orphan_setting("GPX_ORPHAN_CLEANUP_LEASE_SECONDS", 900))
+    stored = [
+        f"{GPX_DIRECTORY}/{route}/{name}"
+        for route in (
+            default_storage.listdir(GPX_DIRECTORY)[0]
+            if default_storage.exists(GPX_DIRECTORY)
+            else []
         )
-        orphan.save(update_fields=["attempts", "last_attempt_at", "claim_token", "claimed_until"])
-        return token, orphan.storage_key, None
-
-
-def _complete_orphan_payload(orphan_id: int, token: str, **extra: Any) -> dict[str, Any]:
-    with transaction.atomic():
-        orphan = OrphanPayloadCleanup.objects.select_for_update().get(pk=orphan_id)
-        if orphan.status in [OrphanPayloadStatus.COMPLETED, OrphanPayloadStatus.EXHAUSTED]:
-            return _orphan_result(orphan, **extra)
-        if orphan.claim_token != token:
-            return _orphan_result(orphan, claimed=True, **extra)
-        orphan.status = OrphanPayloadStatus.COMPLETED
-        orphan.completed_at = timezone.now()
-        orphan.last_error = ""
-        orphan.next_retry_at = None
-        orphan.claim_token = ""
-        orphan.claimed_until = None
-        orphan.save(
-            update_fields=[
-                "status",
-                "completed_at",
-                "last_error",
-                "next_retry_at",
-                "claim_token",
-                "claimed_until",
-            ]
+        for name in default_storage.listdir(f"{GPX_DIRECTORY}/{route}")[1]
+    ]
+    referenced = set(
+        RouteVersion.objects.filter(original_gpx_storage_key__gt="").values_list(
+            "original_gpx_storage_key", flat=True
         )
-        return _orphan_result(orphan, **extra)
-
-
-def _fail_orphan_payload(orphan_id: int, token: str, error: str) -> dict[str, Any]:
-    with transaction.atomic():
-        orphan = OrphanPayloadCleanup.objects.select_for_update().get(pk=orphan_id)
-        if orphan.status in [OrphanPayloadStatus.COMPLETED, OrphanPayloadStatus.EXHAUSTED]:
-            return _orphan_result(orphan)
-        if orphan.claim_token != token:
-            return _orphan_result(orphan, claimed=True)
-        now = timezone.now()
-        max_attempts = max(1, _orphan_setting("GPX_ORPHAN_CLEANUP_MAX_ATTEMPTS", 5))
-        orphan.last_error = error
-        if orphan.attempts >= max_attempts:
-            orphan.status = OrphanPayloadStatus.EXHAUSTED
-            orphan.next_retry_at = None
-        else:
-            orphan.status = OrphanPayloadStatus.FAILED
-            orphan.next_retry_at = now + timedelta(seconds=_orphan_retry_delay(orphan.attempts))
-        orphan.claim_token = ""
-        orphan.claimed_until = None
-        orphan.save(
-            update_fields=[
-                "status",
-                "last_error",
-                "next_retry_at",
-                "claim_token",
-                "claimed_until",
-            ]
-        )
-        return _orphan_result(orphan, error=orphan.last_error)
-
-
-def cleanup_orphan_payload(orphan_id: int, *, respect_backoff: bool = False) -> dict[str, Any]:
-    """Retry deletion of a payload left by a failed import transaction."""
-
-    token, storage_key, result = _claim_orphan_payload(orphan_id, respect_backoff=respect_backoff)
-    if result is not None:
-        return result
-    assert token is not None and storage_key is not None
-    try:
-        # Never delete a key that a route version now uses.
-        if RouteVersion.objects.filter(original_gpx_storage_key=storage_key).exists():
-            return _complete_orphan_payload(orphan_id, token, protected=True)
-        default_storage.delete(storage_key)
-    except FileNotFoundError:
-        return _complete_orphan_payload(orphan_id, token)
-    except Exception as exc:
-        message = str(exc)[:4000]
-        result = _fail_orphan_payload(orphan_id, token, message)
-        logger.warning("Orphan payload cleanup failed for record %s: %s", orphan_id, message)
-        return result
-    return _complete_orphan_payload(orphan_id, token)
-
-
-def _select_orphan_reconciliation_candidates(*, limit: int, now: Any) -> list[OrphanPayloadCleanup]:
-    """Select a bounded, round-robin batch of pending and due failed work."""
-
-    common = Q(next_retry_at__isnull=True) | Q(next_retry_at__lte=now)
-    available = Q(claimed_until__isnull=True) | Q(claimed_until__lte=now)
-    with transaction.atomic():
-        cursor, _ = OrphanPayloadReconciliationState.objects.select_for_update().get_or_create(pk=1)
-        pending = list(
-            OrphanPayloadCleanup.objects.filter(status=OrphanPayloadStatus.PENDING)
-            .filter(common)
-            .filter(available)
-            .order_by("created_at", "pk")[:limit]
-        )
-        failed = list(
-            OrphanPayloadCleanup.objects.filter(status=OrphanPayloadStatus.FAILED)
-            .filter(common)
-            .filter(available)
-            .order_by(
-                Coalesce("next_retry_at", "created_at"),
-                "created_at",
-                "pk",
-            )[:limit]
-        )
-        if not pending and not failed:
-            return []
-        if limit == 1:
-            preferred = (
-                OrphanPayloadReconciliationState.Bucket.PENDING
-                if cursor.last_selected_bucket == OrphanPayloadReconciliationState.Bucket.FAILED
-                else OrphanPayloadReconciliationState.Bucket.FAILED
-            )
-            if preferred == OrphanPayloadReconciliationState.Bucket.PENDING and pending:
-                selected = [pending[0]]
-            elif preferred == OrphanPayloadReconciliationState.Bucket.FAILED and failed:
-                selected = [failed[0]]
-            elif pending:
-                selected = [pending[0]]
-            else:
-                selected = [failed[0]]
-        else:
-            pending_budget = min(len(pending), (limit + 1) // 2)
-            failed_budget = min(len(failed), limit // 2)
-            selected = [*pending[:pending_budget], *failed[:failed_budget]]
-            remaining = limit - len(selected)
-            if remaining and len(pending) > pending_budget:
-                selected.extend(pending[pending_budget : pending_budget + remaining])
-                remaining = limit - len(selected)
-            if remaining and len(failed) > failed_budget:
-                selected.extend(failed[failed_budget : failed_budget + remaining])
-        cursor.last_selected_bucket = (
-            OrphanPayloadReconciliationState.Bucket.PENDING
-            if selected[-1].status == OrphanPayloadStatus.PENDING
-            else OrphanPayloadReconciliationState.Bucket.FAILED
-        )
-        cursor.save(update_fields=["last_selected_bucket", "updated_at"])
-        return selected
-
-
-def reconcile_orphan_payloads(*, limit: int = 100) -> dict[str, int]:
-    """Process a bounded batch of orphan payloads, each one independently."""
-
-    limit = max(1, int(limit))
-    now = timezone.now()
-    candidates = _select_orphan_reconciliation_candidates(limit=limit, now=now)
-    processed = completed = failed = exhausted = skipped = retried = 0
-    for candidate in candidates:
-        retried += int(candidate.attempts > 0)
+    )
+    # A younger file may belong to an import that has not committed yet, or to a
+    # newer database than the one just restored.
+    newest = timezone.now() - older_than
+    unreferenced = []
+    for key in stored:
+        if key in referenced:
+            continue
         try:
-            result = cleanup_orphan_payload(candidate.pk, respect_backoff=True)
-        except OrphanPayloadCleanup.DoesNotExist:
-            # Finished by another reconciler meanwhile.
-            skipped += 1
+            if default_storage.get_modified_time(key) < newest:
+                unreferenced.append(key)
+        except FileNotFoundError:  # its failed import deleted it meanwhile
             continue
-        if result.get("claimed") or result.get("deferred"):
-            skipped += 1
-            continue
-        processed += 1
-        if result["status"] == OrphanPayloadStatus.COMPLETED:
-            completed += 1
-        elif result["status"] == OrphanPayloadStatus.FAILED:
-            failed += 1
-        elif result["status"] == OrphanPayloadStatus.EXHAUSTED:
-            exhausted += 1
-    if failed or exhausted:
-        logger.warning(
-            "Orphan payload reconciliation left %s failed and %s exhausted record(s) "
-            "after processing %s",
-            failed,
-            exhausted,
-            processed,
-        )
-    return {
-        "processed": processed,
-        "completed": completed,
-        "failed": failed,
-        "exhausted": exhausted,
-        "retried": retried,
-        "skipped": skipped,
-    }
+    # Many at once mean the wrong or an older database, not failed imports.
+    if len(unreferenced) > max(20, len(referenced) // 20) and not force:
+        raise RuntimeError(f"{len(unreferenced)} of {len(stored)} GPX files have no route version")
+    for key in unreferenced:
+        default_storage.delete(key)
+    return {"stored": len(stored), "deleted": len(unreferenced)}

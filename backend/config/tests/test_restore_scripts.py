@@ -27,17 +27,15 @@ def test_restore_failure_path_restores_database_and_gpx_pair() -> None:
     assert failure_handler.index("stop $writers") < failure_handler.index(
         "restore_previous_database"
     )
-    assert script.index("before_db_file=") < script.index('"/backup/db-${BACKUP_ID}.dump"')
+    assert script.index("before_db_file=") < script.index('load_database "db-${BACKUP_ID}.dump"')
 
 
-@pytest.mark.parametrize("name", ["backup.sh", "restore.sh"])
-def test_backup_and_restore_only_touch_services_in_the_active_compose_model(name: str) -> None:
-    script = (Path(__file__).parents[3] / "deploy" / name).read_text()
+def test_restore_only_touches_services_in_the_active_compose_model() -> None:
+    script = (Path(__file__).parents[3] / "deploy" / "restore.sh").read_text()
     assert "$COMPOSE config --services" in script
     # The default must follow the BIKEMAPY_LEAN toggle so cron jobs agree.
     assert 'COMPOSE="${COMPOSE:-$(dirname "$0")/compose.sh}"' in script
-    services = "backend|worker|beat|api-rs" if name == "restore.sh" else "backend|worker|beat"
-    assert f"writers=\"$(active_services '{services}')\"" in script
+    assert "writers=\"$(active_services 'backend|worker|beat|api-rs')\"" in script
     for hardcoded in ("backend worker beat", "start db redis"):
         assert hardcoded not in script
 
@@ -93,39 +91,6 @@ def test_restore_drill_uses_full_schema_disposable_volume_and_application_checks
     assert "restore-drill-history.gpx" in workflow
     assert "GPX_SHA256" in seed
     assert "original_gpx_storage_key=storage_key" in seed
-
-
-def test_restore_gpx_validator_accepts_fixture_and_rejects_semantically_invalid_payload(
-    tmp_path: Path,
-) -> None:
-    root = Path(__file__).parents[3]
-    validator = root / "scripts" / "validate_restore_gpx.py"
-    fixture = root / "deploy" / "restore-drill-fixture.gpx"
-    invalid = tmp_path / "invalid.gpx"
-    invalid.write_text(
-        '<gpx version="1.1" xmlns="http://www.topografix.com/GPX/1/1"><metadata /></gpx>'
-    )
-    environment = {**os.environ, "DJANGO_DATABASE_ENGINE": "django.db.backends.sqlite3"}
-
-    valid_result = subprocess.run(
-        [sys.executable, str(validator), str(fixture)],
-        check=False,
-        capture_output=True,
-        text=True,
-        env=environment,
-    )
-    invalid_result = subprocess.run(
-        [sys.executable, str(validator), str(invalid)],
-        check=False,
-        capture_output=True,
-        text=True,
-        env=environment,
-    )
-
-    assert valid_result.returncode == 0
-    assert "valid" in valid_result.stdout
-    assert invalid_result.returncode == 1
-    assert "no direct route points" in invalid_result.stderr
 
 
 def test_restore_gpx_references_validates_all_rows(tmp_path: Path) -> None:
@@ -435,3 +400,81 @@ def test_restore_scripts_reject_unsafe_backup_ids(
     assert result.returncode != 0
     if backup_id:
         assert "BACKUP_ID must be" in result.stderr
+
+
+COMPOSE_STAND_IN = """#!/usr/bin/env bash
+echo "compose $*" >> "$CALLS"
+case "$1" in
+  config) printf 'backend\\ndb\\nproxy\\n' ;;
+  exec)
+    for argument in "$@"; do
+      [[ "$argument" == --file=/backup/* ]] && echo dump > "$BACKUP_DIR/${argument##*/}"
+    done
+    ;;
+esac
+exit 0
+"""
+# Only the archive of the GPX volume matters here: an archive with one file.
+DOCKER_STAND_IN = """#!/usr/bin/env bash
+echo "docker $*" >> "$CALLS"
+for argument in "$@"; do
+  [[ "$argument" == /backup/*.part ]] && tar czf "$BACKUP_DIR/${argument##*/}" -C "$VOLUME" .
+done
+exit 0
+"""
+
+
+@pytest.fixture
+def stand_ins(tmp_path: Path) -> dict[str, str]:
+    """Run the deploy scripts without Docker; every call is written to CALLS."""
+    programs, volume, backups = tmp_path / "bin", tmp_path / "volume", tmp_path / "backup"
+    for directory in (programs, volume / "media/gpx/routes", backups):
+        directory.mkdir(parents=True)
+    (volume / "media/gpx/routes/one.gpx").write_text("payload")
+    for name, content in (("compose", COMPOSE_STAND_IN), ("docker", DOCKER_STAND_IN)):
+        (programs / name).write_text(content)
+        (programs / name).chmod(0o755)
+    return {
+        **os.environ,
+        "PATH": f"{programs}:{os.environ['PATH']}",
+        "COMPOSE": "compose",
+        "CALLS": str(tmp_path / "calls"),
+        "VOLUME": str(volume),
+        "BACKUP_DIR": str(backups),
+        "BACKUP_ID": "20260101T030000Z",
+        "POSTGRES_DB": "bikemapy",
+    }
+
+
+def test_backup_keeps_the_site_running_and_restore_starts_from_an_empty_database(
+    stand_ins: dict[str, str],
+) -> None:
+    deploy = Path(__file__).parents[3] / "deploy"
+    calls = Path(stand_ins["CALLS"])
+
+    subprocess.run(["bash", str(deploy / "backup.sh")], env=stand_ins, check=True)
+    # Files after the rows that name them, and nothing stopped or started.
+    assert [line.split()[:2] for line in calls.read_text().splitlines()] == [
+        ["docker", "volume"],
+        ["compose", "exec"],
+        ["docker", "run"],
+    ]
+
+    calls.unlink()
+    subprocess.run(
+        ["bash", str(deploy / "restore.sh"), stand_ins["BACKUP_ID"]], env=stand_ins, check=True
+    )
+    log = calls.read_text()
+    steps = [
+        "compose stop backend",
+        "--file=/backup/db-before-restore-",
+        'CREATE DATABASE "bikemapy_restore"',
+        "/backup/db-20260101T030000Z.dump",
+        # The running database goes only once the dump is loaded.
+        'DROP DATABASE IF EXISTS "bikemapy" WITH (FORCE)',
+        'ALTER DATABASE "bikemapy_restore" RENAME TO "bikemapy"',
+        "compose up -d backend",
+    ]
+    positions = [log.index(step) for step in steps]
+    assert positions == sorted(positions)
+    assert "--clean" not in log

@@ -40,6 +40,72 @@ The Pages Functions in `frontend/functions/` add route metadata to shared
 route URLs and serve the sitemap. They need `PUBLIC_API_ORIGIN` and
 `PUBLIC_SITE_URL` (or the `VITE_*` equivalents).
 
+### Without the API
+
+With `VITE_STATIC_CATALOGUE_URL` (the public URL of the catalogue, ending in `/`)
+the site needs no public API; the database and the administration stay. Once, in
+Cloudflare:
+
+1. Create the bucket for the catalogue and give it a custom domain (`r2.dev` addresses
+   are rate-limited), and a second, private bucket for the route reports.
+2. Add a cache rule for that domain: "Eligible for cache" with Edge TTL "Use
+   cache-control header if present, bypass cache if not", and Browser TTL "Respect
+   origin". Without it JSON, GPX and map tiles are not cached and every request reads
+   the bucket.
+3. Give the bucket the CORS policy below.
+4. Create an R2 API token for the host, "Object Read & Write" for these two buckets only.
+5. In the Pages project bind the buckets as `CATALOGUE` and `REPORTS`, add the secret
+   `TURNSTILE_SECRET_KEY`, and set `VITE_STATIC_CATALOGUE_URL` (with
+   `VITE_ENABLE_REPORTS` and `VITE_TURNSTILE_SITE_KEY` for the reports).
+
+```json
+[
+  {
+    "AllowedOrigins": ["https://bikemapy.cz", "https://www.bikemapy.cz"],
+    "AllowedMethods": ["GET", "HEAD"],
+    "AllowedHeaders": ["Range"],
+    "ExposeHeaders": ["ETag", "Content-Range"],
+    "MaxAgeSeconds": 86400
+  }
+]
+```
+
+Pages itself cannot hold the map tiles: it answers a Range request for an uncached file
+with the whole file.
+
+Then run these two on the API host, where the GPX volume is, from a timer every 15
+minutes. They need `rclone` with a remote for the token (`no_check_bucket = true`, as it
+may not create buckets) and a directory each that nothing else uses:
+
+```sh
+deploy/publish-static-catalogue.sh /srv/bikemapy/catalogue r2:bikemapy
+deploy/collect-reports.sh /srv/bikemapy/reports r2:bikemapy-reports
+```
+
+The first exports the catalogue and uploads what changed: new files, then the pointers to
+them, then it deletes what nothing names any more. An interrupted run changes nothing for
+visitors or leaves files over, and the next one finishes it. It refuses an export with
+less than 90 % of the routes or GPX files that are online; `ALLOW_FEWER=1` overrides it.
+Watch the age of `/srv/bikemapy/catalogue/.published`, which every successful run
+touches, changed or not. Without the second, the function stops taking reports at 200.
+
+The site is rebuilt only for new code. Its Functions make the route pages and the sitemap
+from the bucket.
+
+The administration's first page shows when the catalogue last changed online and how the
+last run ended. Its button "Publish now" puts a file `request` into `publish/` of this
+checkout, which the backend container sees as `/app/publish`; start the first script when
+it appears, for example from a systemd path unit with `PathExists=`.
+
+The API then only serves the administration and the export. Leave it public for two weeks:
+until then the previous deployment in Pages is the way back. After that close it to
+everyone but the owner and set `BIKEMAPY_API_RS=false` and `BIKEMAPY_API_RS_ROUTES=false`;
+Django answers everything api-rs does, so either way back works without it too.
+
+To take a route down, hide it in the administration. Its page is gone with the next run
+(at most 15 minutes, or "Publish now"); the caches of its map line, detail and
+GPX follow within 30 minutes.
+
 ## Host setup
 
 The API runs on one host behind Cloudflare Tunnel: `cloudflared` forwards the
@@ -66,12 +132,17 @@ use `restart: unless-stopped`; the backend, worker and beat run under
 Docker's init and check `migrate --check` before starting. The worker forks
 `CELERY_WORKER_CONCURRENCY` processes (default 2), and gunicorn runs
 `WEB_WORKERS` (default 3) and ends a request after `GUNICORN_TIMEOUT` seconds
-(default 110, under Nginx's 120). Every service has a memory limit, so one cannot
+(default 110, under Nginx's 120). PostgreSQL cancels a web query after
+`WEB_STATEMENT_TIMEOUT_MS` (default 15000), so a few slow ones cannot hold every
+worker; commands run with `compose exec` have no such limit. Every service has a memory limit, so one cannot
 take a small host's memory from PostgreSQL: `BACKEND_MEM_LIMIT`, `DB_MEM_LIMIT`
 and `WORKER_MEM_LIMIT` (768m each; the backend's includes the scheduled tasks
 lean mode runs in it), fixed ones for Nginx, Redis and beat, and 512m for
 api-rs. PostgreSQL, Redis and Nginx are pinned by digest, since a release pulls
 before it restarts; Dependabot proposes new digests.
+
+Redis 8 reads the volume of 7.4, but 7.4 cannot read it back. To return to an older release in
+full mode, delete the volume `bikemapy_redis_data` first: it holds only the queue and the cache.
 
 ## Release
 
@@ -131,7 +202,8 @@ the cron process. To serve the catalogue without crawling, set
 `CRAWLER_ENABLED=false`: the crawl leaves the beat schedule, `--with-crawl`
 skips it, and `/health/crawler/` answers `disabled` with status 200 instead of
 failing after 36 hours. Keep the hourly line, which finishes queued
-extractions and cleans up. Crawl commands an operator runs by hand still work.
+extractions, cleans up and imports the forum threads the owner adds on the
+Pipeline page of the admin (`/admin/pipeline/`); that works without the crawl.
 
 Switching a running host to lean mode: stop and remove `worker`, `beat` and
 `redis` first, since Compose leaves running containers of services that became
@@ -232,8 +304,8 @@ With Celery, beat rebuilds it every five minutes. In lean mode,
 `run_periodic_tasks` leaves it out: add the `2-59/5` line of
 [`maintenance.cron.example`](../deploy/maintenance.cron.example)
 (`deploy/build-route-snapshot.sh`), off the minutes of the backup and the
-hourly tasks. The script skips a run while a backup has the backend stopped,
-also when the backup stops it mid-build. The first run after a release builds the snapshot; until
+hourly tasks. The script skips a run while a restore has the backend stopped,
+also when the restore stops it mid-build. The first run after a release builds the snapshot; until
 then `/snapshot/current.json` answers 404 and the map uses the viewport API.
 Build it at once with:
 
@@ -273,8 +345,8 @@ run `$COMPOSE up -d` and the readiness check again.
 
 ## Backups and restore
 
-`deploy/backup.sh`, run daily, stops the writers briefly and writes a
-PostgreSQL dump, a GPX volume archive and a SHA-256 manifest to `BACKUP_DIR`.
+`deploy/backup.sh`, run daily, writes a PostgreSQL dump, a GPX volume archive
+and a SHA-256 manifest to `BACKUP_DIR` while the site keeps running.
 Run `deploy/check-backup-freshness.sh` hourly to catch a silent failure, and
 `deploy/retention.sh` to keep the newest 30 snapshots on the host.
 
@@ -283,8 +355,9 @@ SSH account and encrypts them with `age`; the laptop keeps the newest 90. The
 account and forced-command examples are in `deploy/*.example`.
 
 `deploy/restore.sh BACKUP_ID` verifies the manifest, saves the current
-database and GPX volume, restores both and starts the services; if a step
-fails it rolls back and leaves the writers stopped. Verify `/health/ready/`
+database and GPX volume, restores both and starts the services. The database is
+created anew, so a backup from before a release goes back even when the release
+added tables; select the image of that time first. If a step fails it rolls back and leaves the writers stopped. Verify `/health/ready/`
 and a route read before reopening traffic. `deploy/restore-drill.sh BACKUP_ID`
 restores a snapshot into disposable containers without touching production;
 CI runs it every week.
@@ -292,9 +365,7 @@ CI runs it every week.
 ## Logs and errors
 
 Django and Celery log JSON lines to stdout with secrets and IP addresses
-redacted; Docker rotates them at 10 MiB (14 files in production). Sentry is
-optional (`SENTRY_DSN`); events are stripped of request, user and local
-variable data, and the project retention must be set to 30 days.
+redacted; Docker rotates them at 10 MiB (14 files in production).
 
 ## Upgrading a host to the proxy address pool
 
@@ -305,6 +376,25 @@ reattaches the running proxy without its fixed address. Once, after that
 `up`, run `$COMPOSE up -d --force-recreate proxy` and check that
 `docker inspect` shows the proxy at `172.30.0.2` on `bikemapy_proxy`: Django
 trusts the client IP only from that address.
+
+## Upgrading a catalogue imported before mapy-gpx-exporter 0.2.5
+
+Older exporters returned Mapy.com's default route for a link that shares another
+alternative, and 0 m everywhere for a track saved without elevations. Once, after
+a fresh backup and not over the nightly one, run in the backend container (in
+`tmux`: a dropped SSH connection ends the output)
+
+```bash
+python backend/manage.py repair_catalogue --reimport-flat --reimport-variants
+```
+
+It asks Mapy.com about each link, about a second each (half an hour to 45 minutes
+for 1,900 links), and only queues the imports. The `reconcile_extractions` task then downloads up to 100 per run: in
+lean mode hourly, or at once with `manage.py run_periodic_tasks`, repeated until
+the admin shows no queued extraction attempt. A route stays public with its old
+track until its import succeeds, and also when it fails. An interrupted run keeps
+what it queued; run it again, which asks about all links from the start. Run
+`merge_waiting_duplicates` only when the queue is empty.
 
 ## Upgrading a host that ran the game
 

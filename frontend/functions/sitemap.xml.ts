@@ -1,50 +1,24 @@
+import { routePagePath } from '../src/routePages'
+import { renderSitemap, routeUrl } from '../src/siteMetadata'
 import { apiOrigin, siteOrigin, withAbortDeadline } from './metadata'
-import type { PagesContext } from './types'
+import type { PagesContext, PagesEnvironment } from './types'
 
 type RoutePage = {
   results?: Array<{ id?: unknown; slug?: unknown }>
-  next?: string | null
+  count?: number
 }
 
 const PAGE_SIZE = 100
 // Keep below the Pages subrequest budget and the sitemap protocol limit.
 const MAX_PAGES = 45
-
-function routeUrl(origin: string, id: string, slug: string): string {
-  const url = new URL('/', `${origin}/`)
-  url.searchParams.set('route', id)
-  url.searchParams.set('slug', slug)
-  return url.href
-}
-
-function escapeXml(value: string): string {
-  return value.replace(/[<>&"']/g, (character) => {
-    const escaped: Record<string, string> = {
-      '<': '&lt;',
-      '>': '&gt;',
-      '&': '&amp;',
-      '"': '&quot;',
-      "'": '&apos;',
-    }
-    return escaped[character] ?? character
-  })
-}
-
-export function renderSitemap(origin: string, urls: string[]): string {
-  const locations = [...new Set([`${origin}/`, ...urls])]
-  return [
-    '<?xml version="1.0" encoding="UTF-8"?>',
-    '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
-    ...locations.map((location) => `  <url><loc>${escapeXml(location)}</loc></url>`),
-    '</urlset>',
-    '',
-  ].join('\n')
-}
+// With a cold API cache a page takes half a second; one after another they missed a
+// three-second deadline and crawlers got the homepage alone.
+const PARALLEL_PAGES = 5
+const DEADLINE_MS = 20_000
 
 async function fetchRouteUrls(fetcher: typeof fetch, api: string, site: string): Promise<string[]> {
   return withAbortDeadline(async (signal) => {
-    const urls: string[] = []
-    for (let page = 1; page <= MAX_PAGES; page += 1) {
+    const fetchPage = async (page: number): Promise<RoutePage> => {
       const endpoint = new URL('/api/v1/routes/', `${api}/`)
       endpoint.searchParams.set('page', String(page))
       endpoint.searchParams.set('page_size', String(PAGE_SIZE))
@@ -53,31 +27,46 @@ async function fetchRouteUrls(fetcher: typeof fetch, api: string, site: string):
         signal,
       })
       if (!response.ok) throw new Error(`Route catalogue returned ${response.status}`)
-      const payload = (await response.json()) as RoutePage
-      for (const route of payload.results ?? []) {
-        if (route && typeof route.id === 'string' && typeof route.slug === 'string' && route.slug) {
-          urls.push(routeUrl(site, route.id, route.slug))
-        }
-      }
-      if (!payload.next || (payload.results ?? []).length < PAGE_SIZE) break
-      if (page === MAX_PAGES) {
-        // Better the static fallback than an incomplete sitemap.
-        throw new Error('Route catalogue exceeds the sitemap capacity')
-      }
+      return (await response.json()) as RoutePage
     }
-    return urls
-  })
+    const first = await fetchPage(1)
+    const pageCount = Math.ceil(Number(first.count) / PAGE_SIZE)
+    // Better the static fallback than an incomplete sitemap.
+    if (!(pageCount <= MAX_PAGES)) throw new Error('Route catalogue exceeds the sitemap capacity')
+    const pages = [first]
+    for (let page = 2; page <= pageCount; page += PARALLEL_PAGES) {
+      const batch = Array.from(
+        { length: Math.min(PARALLEL_PAGES, pageCount - page + 1) },
+        (_, index) => fetchPage(page + index),
+      )
+      pages.push(...(await Promise.all(batch)))
+    }
+    return pages
+      .flatMap((page) => page.results ?? [])
+      .flatMap((route) =>
+        route && typeof route.id === 'string' && typeof route.slug === 'string' && route.slug
+          ? [routeUrl(site, route.id, route.slug)]
+          : [],
+      )
+  }, DEADLINE_MS)
+}
+
+/** pages.json of the static catalogue: the id and the name of every route. */
+async function cataloguePages(env: PagesEnvironment, site: string): Promise<string[]> {
+  const pages = await env.CATALOGUE?.get('pages.json')
+  if (!pages) throw new Error('The catalogue has no list of pages')
+  return ((await pages.json()) as [string, string][]).map(
+    ([id, name]) => site + routePagePath(id, name),
+  )
 }
 
 export async function onRequest({ request, env, next }: PagesContext): Promise<Response> {
   if (request.method !== 'GET') return next()
   try {
     const site = siteOrigin(env.PUBLIC_SITE_URL ?? env.VITE_PUBLIC_SITE_URL, request.url)
-    const urls = await fetchRouteUrls(
-      fetch,
-      apiOrigin(env.PUBLIC_API_ORIGIN ?? env.VITE_API_URL),
-      site,
-    )
+    const urls = env.VITE_STATIC_CATALOGUE_URL
+      ? await cataloguePages(env, site)
+      : await fetchRouteUrls(fetch, apiOrigin(env.PUBLIC_API_ORIGIN ?? env.VITE_API_URL), site)
     return new Response(renderSitemap(site, urls), {
       headers: {
         'cache-control': 'public, max-age=300, s-maxage=300',

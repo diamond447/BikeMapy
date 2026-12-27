@@ -37,7 +37,6 @@ def _route(key: str, coordinates: list[list[float]], ascent: str | None = None) 
         source=source,
         checksum=key,
         normalized_geometry={"type": "LineString", "coordinates": coordinates},
-        simplified_geometry={"type": "LineString", "coordinates": coordinates},
         technical_status=ProcessingStatus.VALID,
         distance_m=Decimal("20000"),
         ascent_m=Decimal(ascent) if ascent else None,

@@ -1,6 +1,7 @@
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 
+import '@fontsource-variable/manrope'
 import App from './App'
 import { setupCloudflareWebAnalytics } from './analytics'
 import { apiBaseUrl } from './api/client'

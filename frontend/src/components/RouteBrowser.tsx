@@ -1,6 +1,13 @@
-import type { RefObject } from 'react'
+import { useState, type RefObject } from 'react'
 
-import { formatKilometres, hasMetric, routeHeading } from './RouteDetailParts'
+import { isPlaceName, usePlaces, type Place } from '../discovery/places'
+import {
+  formatKilometres,
+  formatMetres,
+  hasElevation,
+  hasMetric,
+  routeHeading,
+} from './RouteDetailParts'
 
 function formatKilometreRange(
   low: string | number | null,
@@ -16,6 +23,7 @@ import { RouteFilters } from './RouteFilters'
 import { SidebarFooter } from './SidebarFooter'
 import { interactionFromClick, type InteractionMode } from './interaction'
 import type { Filters, Route } from '../discovery/types'
+import type { Elsewhere } from '../discovery/useElsewhere'
 import type { ThreadGroup } from '../discovery/useThreadGroups'
 import type { Copy, Language } from '../i18n/types'
 
@@ -27,6 +35,8 @@ type RouteBrowserData = {
   /** Thread groups; empty while a thread is open. */
   groups: ThreadGroup[]
   groupCount: number
+  /** Matches outside the map view, when the view itself holds none. */
+  elsewhere: Elsewhere | null
   openThread: ThreadGroup['thread'] | null
   count: number
   next: string | null
@@ -60,6 +70,8 @@ type RouteBrowserActions = {
   onLoadMore: () => void
   onToggleLanguage: () => void
   onOpenThread: (group: ThreadGroup) => void
+  onShowElsewhere: () => void
+  onShowPlace: (place: Place) => void
   onCloseThread: () => void
 }
 
@@ -78,6 +90,7 @@ export function RouteBrowser({ panelNode, copy, language, data, ui, actions }: R
     routes,
     groups,
     groupCount,
+    elsewhere,
     openThread,
     count,
     next,
@@ -103,8 +116,18 @@ export function RouteBrowser({ panelNode, copy, language, data, ui, actions }: R
     onLoadMore,
     onToggleLanguage,
     onOpenThread,
+    onShowElsewhere,
+    onShowPlace,
     onCloseThread,
   } = actions
+  const [searching, setSearching] = useState(false)
+  const places = usePlaces(filters.search, searching)
+  const showPlace = (place: Place) => {
+    setSearching(false)
+    // Folds the phone keyboard, which covers the list.
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+    onShowPlace(place)
+  }
   const routeCard = (route: Route) => {
     const { name, byline } = routeHeading(route, language)
     return (
@@ -129,6 +152,7 @@ export function RouteBrowser({ panelNode, copy, language, data, ui, actions }: R
               {hasMetric(route.distance_m) && (
                 <span>{formatKilometres(route.distance_m, language)}</span>
               )}
+              {hasElevation(route) && <span>↑ {formatMetres(route.ascent_m, language)}</span>}
               {categoriesEnabled && route.categories[0] && <span>{route.categories[0].name}</span>}
             </span>
           )}
@@ -168,7 +192,16 @@ export function RouteBrowser({ panelNode, copy, language, data, ui, actions }: R
         <span className="panel-toggle-handle" aria-hidden="true" />
       </button>
       <h1 className="sr-only">{copy.heading}</h1>
-      <div className="panel-search">
+      <div
+        className="panel-search"
+        onFocus={(event) => {
+          if ((event.target as HTMLElement).matches('input[type="search"]')) setSearching(true)
+        }}
+        onBlur={(event) => {
+          const next = event.relatedTarget
+          if (!next?.closest('.search-field, .place-suggestions')) setSearching(false)
+        }}
+      >
         <label className="search-field">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
             <circle cx="10.5" cy="10.5" r="6.5" stroke="currentColor" strokeWidth="2" />
@@ -183,8 +216,19 @@ export function RouteBrowser({ panelNode, copy, language, data, ui, actions }: R
           <input
             type="search"
             aria-label={copy.searchRoutes}
+            maxLength={200} // MAX_SEARCH_CHARS of the API
             value={filters.search}
-            onChange={(event) => onUpdateFilter('search', event.target.value)}
+            enterKeyHint="search"
+            onChange={(event) => {
+              setSearching(true)
+              onUpdateFilter('search', event.target.value)
+            }}
+            onKeyDown={(event) => {
+              if (event.key === 'Escape') setSearching(false)
+              if (event.key !== 'Enter') return
+              if (places[0] && isPlaceName(places[0], filters.search)) showPlace(places[0])
+              else if (window.innerWidth <= 700) event.currentTarget.blur()
+            }}
             // On a phone the wordmark shares the field, so the hint is shorter.
             placeholder={
               typeof window !== 'undefined' && window.innerWidth <= 700
@@ -200,6 +244,22 @@ export function RouteBrowser({ panelNode, copy, language, data, ui, actions }: R
             </span>
           )}
         </label>
+        {places.length > 0 && (
+          <ul className="place-suggestions" aria-label={copy.places}>
+            {places.map((place) => (
+              <li key={place.name}>
+                <button
+                  type="button"
+                  // The field keeps the focus, or the list would be gone before the click.
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => showPlace(place)}
+                >
+                  {copy.routesAround(place.name)}
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
         <RouteFilters
           copy={copy}
           language={language}
@@ -217,6 +277,12 @@ export function RouteBrowser({ panelNode, copy, language, data, ui, actions }: R
         <div className="results-heading" data-sheet-handle>
           <h2>{loading ? copy.reading : error ? copy.unavailable : copy.resultHeading}</h2>
           <span className="results-count">{!loading && !error && copy.routeCount(count)}</span>
+          {elsewhere && (
+            // The collapsed phone sheet shows only this heading.
+            <button type="button" className="clear-filters phone-only" onClick={onShowElsewhere}>
+              {copy.showElsewhere(elsewhere.routeCount)}
+            </button>
+          )}
           {filtersChanged(filters) && (
             <button type="button" className="clear-filters" onClick={onResetFilters}>
               {copy.clearFilters}
@@ -234,11 +300,18 @@ export function RouteBrowser({ panelNode, copy, language, data, ui, actions }: R
         )}
         {!loading && !error && (openThread ? routes.length : groups.length) === 0 && (
           <div className="notice">
-            <strong>{copy.noMatches}</strong>
-            <span>{copy.widerSearch}</span>
-            <button type="button" onClick={onResetFilters}>
-              {copy.clearFilters}
-            </button>
+            <strong>{elsewhere ? copy.noneInView : copy.noMatches}</strong>
+            <span>{elsewhere ? copy.foundElsewhere : copy.widerSearch}</span>
+            {elsewhere && (
+              <button type="button" onClick={onShowElsewhere}>
+                {copy.showElsewhere(elsewhere.routeCount)}
+              </button>
+            )}
+            {!elsewhere && (
+              <button type="button" onClick={onResetFilters}>
+                {copy.clearFilters}
+              </button>
+            )}
           </div>
         )}
         <nav className="route-list" aria-label={copy.routes} tabIndex={-1}>
@@ -256,7 +329,7 @@ export function RouteBrowser({ panelNode, copy, language, data, ui, actions }: R
                 </svg>
                 {copy.allThreads}
               </button>
-              <h3>{openThread.title}</h3>
+              <h3>{openThread.title || routes[0]?.sources[0]?.posts[0]?.thread_title}</h3>
             </div>
           )}
           {openThread

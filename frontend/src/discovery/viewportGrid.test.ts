@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest'
 
-import { isZoomedOutTooFar, snapPoint, snapToTileGrid, type Bounds } from './viewportGrid'
+import {
+  boundsAround,
+  isZoomedOutTooFar,
+  snapPoint,
+  snapToTileGrid,
+  type Bounds,
+} from './viewportGrid'
 
 const prague: Bounds = [14.35, 50.03, 14.52, 50.12]
 
@@ -61,5 +67,14 @@ describe('snapPoint', () => {
   it('gives nearby centres the same rounded point', () => {
     expect(snapPoint(14.4301, 50.0801, 12)).toBe(snapPoint(14.4312, 50.0808, 12))
     expect(snapPoint(14.43, 50.08, 12)).not.toBe(snapPoint(14.53, 50.08, 12))
+  })
+})
+
+describe('boundsAround', () => {
+  it('gives the bounds MapLibre reports for the same map', () => {
+    // map.getBounds() of a 390 x 844 map at the default view.
+    const bounds = boundsAround({ longitude: 16.6, latitude: 49.2, zoom: 7.5 }, 390, 844)
+    const expected = [15.8425706, 48.1173245, 17.3574294, 50.2594825]
+    bounds.forEach((value, index) => expect(value).toBeCloseTo(expected[index], 6))
   })
 })

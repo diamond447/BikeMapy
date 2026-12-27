@@ -3,11 +3,13 @@
 from typing import Any
 
 from django.conf import settings
+from django.contrib import messages
 from django.contrib.admin import AdminSite
 from django.core.cache import cache
-from django.http import HttpRequest, HttpResponseForbidden
+from django.http import HttpRequest, HttpResponse, HttpResponseForbidden, HttpResponseRedirect
 from django.template.response import TemplateResponse
-from django.urls import URLPattern, URLResolver, path
+from django.urls import URLPattern, URLResolver, path, reverse
+from django.views.decorators.http import require_POST
 
 from .authorization import is_owner
 
@@ -27,6 +29,19 @@ def deployment_mode() -> dict[str, Any]:
     }
 
 
+@require_POST
+def publish_view(request: HttpRequest) -> HttpResponse:
+    from apps.catalogue.publishing import request_publication
+
+    try:
+        request_publication()
+    except OSError as exc:
+        messages.error(request, f"The host cannot be asked to publish: {exc.strerror}.")
+    else:
+        messages.success(request, "Publishing starts within a few seconds.")
+    return HttpResponseRedirect(reverse("owner_admin:index"))
+
+
 class OwnerAdminSite(AdminSite):
     site_header = "BikeMapy owner administration"
     site_title = "BikeMapy admin"
@@ -35,13 +50,28 @@ class OwnerAdminSite(AdminSite):
     def index(
         self, request: HttpRequest, extra_context: dict[str, Any] | None = None
     ) -> TemplateResponse:
-        return super().index(request, {**(extra_context or {}), "deployment": deployment_mode()})
+        from apps.catalogue.publishing import publication
+
+        return super().index(
+            request,
+            {
+                **(extra_context or {}),
+                "deployment": deployment_mode(),
+                "publication": publication(),
+            },
+        )
 
     def get_urls(self) -> list[URLResolver | URLPattern]:
-        from apps.ingestion.admin_views import pipeline_view, requeue_group_view
+        from apps.ingestion.admin_views import add_thread_view, pipeline_view, requeue_group_view
 
         return [
+            path("publish/", self.admin_view(publish_view), name="publish"),  # type: ignore[no-untyped-call]
             path("pipeline/", self.admin_view(pipeline_view), name="pipeline"),  # type: ignore[no-untyped-call]
+            path(
+                "pipeline/add-thread/",
+                self.admin_view(add_thread_view),  # type: ignore[no-untyped-call]
+                name="pipeline_add_thread",
+            ),
             path(
                 "pipeline/requeue/<str:key>/",
                 self.admin_view(requeue_group_view),  # type: ignore[no-untyped-call]

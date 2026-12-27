@@ -41,5 +41,5 @@ worker-smoke:
 
 integration:
 	docker compose up -d --build db redis backend worker
-	docker compose exec backend uv run --locked --no-dev python backend/manage.py migrate --noinput
-	docker compose exec backend uv run --locked --no-dev python scripts/check_integrations.py
+	docker compose exec backend python backend/manage.py migrate --noinput
+	docker compose exec backend python scripts/check_integrations.py

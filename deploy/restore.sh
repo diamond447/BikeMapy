@@ -46,6 +46,23 @@ rollback_db_ready=0
 rollback_gpx_ready=0
 rm -f "$BACKUP_DIR"/db-before-restore-${BACKUP_ID}-*.dump.part \
   "$BACKUP_DIR"/gpx-before-restore-${BACKUP_ID}-*.tar.gz.part
+admin_sql() {
+  $COMPOSE exec -T db psql --username="$POSTGRES_USER" --dbname=postgres --quiet \
+    --set=ON_ERROR_STOP=1 "$@"
+}
+# Into an empty database. Over the running one, pg_restore --clean fails as soon as a
+# later release has added a table: the dump does not know it, and its foreign keys
+# keep the older tables from being dropped. It takes the place of the running one only
+# when all of it is loaded, so a restore killed on the way leaves that one whole.
+load_database() {
+  local new_db="${POSTGRES_DB}_restore"
+  admin_sql --command="DROP DATABASE IF EXISTS \"$new_db\" WITH (FORCE)" \
+    --command="CREATE DATABASE \"$new_db\"" \
+    && $COMPOSE exec -T db pg_restore --username="$POSTGRES_USER" --exit-on-error \
+      --no-owner --no-privileges --dbname="$new_db" "/backup/$1" \
+    && admin_sql --command="DROP DATABASE IF EXISTS \"$POSTGRES_DB\" WITH (FORCE)" \
+      --command="ALTER DATABASE \"$new_db\" RENAME TO \"$POSTGRES_DB\""
+}
 restore_previous_gpx() {
   if (( rollback_gpx_ready )) && [[ -s "$before_file" ]]; then
     docker run --rm -v "${GPX_VOLUME}:/data" -v "$BACKUP_DIR:/backup:ro" alpine \
@@ -56,8 +73,7 @@ restore_previous_gpx() {
 restore_previous_database() {
   if (( rollback_db_ready )) && [[ -s "$before_db_file" ]]; then
     $COMPOSE start $stores >/dev/null 2>&1 || true
-    $COMPOSE exec -T db pg_restore --username="$POSTGRES_USER" --clean --if-exists \
-      --no-owner --no-privileges --dbname="$POSTGRES_DB" "/backup/$before_db_file_name" \
+    load_database "$before_db_file_name" \
       || echo "WARNING: automatic database rollback failed; restore $before_db_file manually" >&2
   fi
 }
@@ -81,8 +97,7 @@ mv -f "$BACKUP_DIR/$before_file_name.part" "$before_file"
 rollback_gpx_ready=1
 # Without grants: the api-rs reader may not exist in this cluster yet, and its
 # grants are made again below.
-$COMPOSE exec -T db pg_restore --username="$POSTGRES_USER" --clean --if-exists \
-  --no-owner --no-privileges --dbname="$POSTGRES_DB" "/backup/db-${BACKUP_ID}.dump"
+load_database "db-${BACKUP_ID}.dump"
 docker run --rm -v "${GPX_VOLUME}:/data" -v "$BACKUP_DIR:/backup:ro" alpine \
   sh -c 'find /data -mindepth 1 -maxdepth 1 -exec rm -rf {} + && tar xzf "/backup/gpx-'"$BACKUP_ID"'.tar.gz" -C /data'
 test -s "$before_file"

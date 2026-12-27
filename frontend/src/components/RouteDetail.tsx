@@ -1,5 +1,6 @@
-import type { RefObject } from 'react'
+import { useState, type RefObject } from 'react'
 
+import { downloadGpx } from '../gpxDownload'
 import { trackProductEvent } from '../analytics'
 import type { Route } from '../discovery/types'
 import type { Copy, Language } from '../i18n/types'
@@ -7,6 +8,8 @@ import {
   ElevationProfile,
   RouteSources,
   formatKilometres,
+  formatMetres,
+  hasElevation,
   hasMetric,
   routeHeading,
 } from './RouteDetailParts'
@@ -15,6 +18,7 @@ import { interactionFromClick, type InteractionMode } from './interaction'
 
 type RouteDetailData = {
   selectedRoute: Route | null | undefined
+  selectedGone: boolean
   selectedMetadataError: string | null
   selectedGeometryError: string | null
   selectedMetadataLoading: boolean
@@ -32,8 +36,7 @@ type RouteDetailData = {
 type RouteDetailActions = {
   onBack: (interaction: InteractionMode) => void
   onNextOverlap: (direction: number) => void
-  onRetryMetadata: () => void
-  onRetryGeometry: () => void
+  onRetry: () => void
   onCopyLink: () => void
   onOpenReport: () => void
   onClose: (interaction: InteractionMode) => void
@@ -64,6 +67,7 @@ export function RouteDetail({
   const {
     categoriesEnabled,
     selectedRoute,
+    selectedGone,
     selectedMetadataError,
     selectedGeometryError,
     selectedMetadataLoading,
@@ -78,8 +82,7 @@ export function RouteDetail({
   const {
     onBack,
     onNextOverlap,
-    onRetryMetadata,
-    onRetryGeometry,
+    onRetry,
     onCopyLink,
     onOpenReport,
     onClose,
@@ -87,10 +90,9 @@ export function RouteDetail({
     onProfileHover,
     onSheetToggle,
   } = actions
+  // The route whose GPX the server refused.
+  const [gpxFailedId, setGpxFailedId] = useState<string | null>(null)
   const heading = selectedRoute ? routeHeading(selectedRoute, language) : null
-  const metres = new Intl.NumberFormat(language === 'cs' ? 'cs-CZ' : 'en-GB', {
-    maximumFractionDigits: 0,
-  })
   const routeType =
     selectedRoute?.loop_status === 'loop'
       ? copy.loop.toLowerCase()
@@ -106,17 +108,23 @@ export function RouteDetail({
           selectedRoute.distance_m,
           formatKilometres(selectedRoute.distance_m, language),
         ],
-        [copy.ascent, selectedRoute.ascent_m, `${metres.format(Number(selectedRoute.ascent_m))} m`],
-        [
-          copy.descent,
-          selectedRoute.descent_m,
-          `${metres.format(Number(selectedRoute.descent_m))} m`,
-        ],
+        ...(hasElevation(selectedRoute)
+          ? [
+              [copy.ascent, selectedRoute.ascent_m, formatMetres(selectedRoute.ascent_m, language)],
+              [
+                copy.descent,
+                selectedRoute.descent_m,
+                formatMetres(selectedRoute.descent_m, language),
+              ],
+            ]
+          : []),
       ].filter(([, value]) => hasMetric(value as string | null | undefined))
     : []
-  const status = selectedMetadataError
-    ? null
-    : (selectedGeometryError ??
+  const failed = Boolean(selectedMetadataError || selectedGeometryError)
+  const status = selectedGone
+    ? copy.routeGoneHint
+    : (selectedMetadataError ??
+      selectedGeometryError ??
       (selectedRoute
         ? selectedGeometryLoading
           ? copy.fullGeometryLoading
@@ -189,7 +197,11 @@ export function RouteDetail({
           <div>
             <h2 id="route-detail-title" ref={headingNode} tabIndex={-1}>
               {heading?.name ??
-                (selectedMetadataLoading ? copy.loadingRoute : copy.detailsUnavailable)}
+                (selectedGone
+                  ? copy.routeGone
+                  : selectedMetadataLoading
+                    ? copy.loadingRoute
+                    : copy.route)}
             </h2>
             {byline && <p className="detail-byline">{byline}</p>}
           </div>
@@ -218,7 +230,14 @@ export function RouteDetail({
                   className="detail-primary"
                   href={selectedRoute.gpx_download_url}
                   download
-                  onClick={() => trackProductEvent('gpx_download_click', selectedRoute.id)}
+                  onClick={(event) => {
+                    trackProductEvent('gpx_download_click', selectedRoute.id)
+                    event.preventDefault()
+                    setGpxFailedId(null)
+                    void downloadGpx(event.currentTarget.href, selectedRoute.title).then((saved) =>
+                      setGpxFailedId(saved ? null : selectedRoute.id),
+                    )
+                  }}
                 >
                   <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
                     <path
@@ -266,8 +285,10 @@ export function RouteDetail({
                 {copy.copyLink}
               </a>
             </div>
-            {selectedRoute.gpx_download_url === null && (
-              <p className="gpx-notice">{copy.gpxUnavailable}</p>
+            {(selectedRoute.gpx_download_url === null || gpxFailedId === selectedRoute.id) && (
+              <p className="gpx-notice" role="status">
+                {copy.gpxUnavailable}
+              </p>
             )}
           </>
         )}
@@ -289,15 +310,14 @@ export function RouteDetail({
         {selectedRoute?.reviewed && (
           <p className="reviewed-disclaimer">{copy.reviewedDisclaimer}</p>
         )}
-        {status && <p className="detail-source">{status}</p>}
-        {selectedMetadataError && (
-          <button type="button" className="detail-retry" onClick={onRetryMetadata}>
-            {copy.retryDetails}
-          </button>
+        {status && (
+          <p className="detail-source" role="status">
+            {status}
+          </p>
         )}
-        {selectedGeometryError && (
-          <button type="button" className="detail-retry" onClick={onRetryGeometry}>
-            {copy.retryGeometry}
+        {failed && !selectedGone && (
+          <button type="button" className="detail-retry" onClick={onRetry}>
+            {copy.tryAgain}
           </button>
         )}
         {selectedRoute && (

@@ -13,6 +13,7 @@ export function ReportDialog({ copy, controller, onCancel }: ReportDialogProps) 
   const {
     dialogNode,
     messageNode,
+    thanksNode,
     turnstileNode,
     submitNode,
     sent: reportSent,
@@ -24,6 +25,7 @@ export function ReportDialog({ copy, controller, onCancel }: ReportDialogProps) 
     outcome: reportOutcome,
     error: reportError,
     configured: turnstileConfigured,
+    blocked,
     invalid: onInvalid,
     submit: onSubmit,
     setReason: onReasonChange,
@@ -44,7 +46,9 @@ export function ReportDialog({ copy, controller, onCancel }: ReportDialogProps) 
         <h2 id="report-title">{copy.reportTitle}</h2>
         <p className="report-description">{copy.reportDescription}</p>
         {reportSent ? (
-          <p role="status">{copy.reportThanks}</p>
+          <p ref={thanksNode} role="status" tabIndex={-1}>
+            {copy.reportThanks}
+          </p>
         ) : (
           <form onInvalid={onInvalid} onSubmit={onSubmit}>
             <label htmlFor="report-reason">{copy.reportReason}</label>
@@ -91,7 +95,7 @@ export function ReportDialog({ copy, controller, onCancel }: ReportDialogProps) 
                 onChange={(event) => onTokenChange(event.target.value)}
               />
               <p id="report-security-hint" className="report-security-hint">
-                {copy.reportSecurity}
+                {blocked ? copy.reportBlocked : copy.reportSecurity}
               </p>
             </div>
             <label className="report-honeypot" aria-hidden="true">
@@ -130,7 +134,7 @@ export function ReportDialog({ copy, controller, onCancel }: ReportDialogProps) 
         )}
         {reportSent && (
           <button type="button" onClick={onCancel}>
-            {copy.cancel}
+            {copy.close}
           </button>
         )}
       </section>

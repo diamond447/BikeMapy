@@ -67,10 +67,6 @@ def published_route() -> Route:
             "type": "LineString",
             "coordinates": [[16.0, 49.0], [16.1, 49.001], [16.2, 49.0]],
         },
-        simplified_geometry={
-            "type": "LineString",
-            "coordinates": [[16.0, 49.0], [16.2, 49.0]],
-        },
         technical_status=ProcessingStatus.VALID,
         distance_m=Decimal("20000"),
     )
@@ -339,9 +335,9 @@ def test_non_gis_viewport_scan_keeps_configured_bound_before_bbox_filter(
             version_number=1,
             checksum=f"candidate-{route_id}",
             normalized_geometry=geometry,
-            simplified_geometry=geometry,
             technical_status=ProcessingStatus.VALID,
         )
+        generate_browse_geometries(version)
         route.current_approved_version = version
         route.save(update_fields=["current_approved_version", "updated_at"])
         routes.append(route)
@@ -517,7 +513,6 @@ def test_long_route_browse_geometry_generation_is_bounded(published_route: Route
         version_number=2,
         checksum="long-browse",
         normalized_geometry=payload,
-        simplified_geometry=payload,
         technical_status=ProcessingStatus.VALID,
     )
     rows = generate_browse_geometries(version, zooms=(12,))
@@ -613,7 +608,6 @@ def test_representative_route_viewport_benchmark(published_route: Route) -> None
 
     rng = random.Random(2026)
     geometries: list[Any] = []
-    simplified_geometries: list[Any] = []
     for _index in range(1, 2_000):
         longitude, latitude = rng.uniform(12.6, 18.4), rng.uniform(48.8, 50.8)
         heading = rng.uniform(0, 2 * math.pi)
@@ -624,15 +618,12 @@ def test_representative_route_viewport_benchmark(published_route: Route) -> None
             latitude += 0.00027 * math.sin(heading)
             coordinates.append([longitude, latitude])
         payload = {"type": "LineString", "coordinates": coordinates}
-        simplified_payload = {"type": "LineString", "coordinates": coordinates[::10]}
         if _GIS_AVAILABLE:
             from django.contrib.gis.geos import GEOSGeometry
 
             geometries.append(GEOSGeometry(json.dumps(payload), srid=4326))
-            simplified_geometries.append(GEOSGeometry(json.dumps(simplified_payload), srid=4326))
         else:
             geometries.append(payload)
-            simplified_geometries.append(simplified_payload)
     routes = Route.objects.bulk_create(
         [Route(display_title=f"Benchmark route {index}") for index in range(1, 2_000)]
     )
@@ -649,7 +640,6 @@ def test_representative_route_viewport_benchmark(published_route: Route) -> None
                 version_number=1,
                 checksum=f"benchmark-{source.pk}",
                 normalized_geometry=geometries[index],
-                simplified_geometry=simplified_geometries[index],
                 technical_status=ProcessingStatus.VALID,
             )
             for index, source in enumerate(sources)

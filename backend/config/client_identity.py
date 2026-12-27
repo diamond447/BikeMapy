@@ -53,7 +53,19 @@ def client_ip(request: Any) -> str:
 
 
 def rate_limit_identifier(ip_address: str) -> str:
-    """Return an HMAC identifier safe for short-lived throttle cache keys."""
+    """Return an HMAC identifier safe for short-lived throttle cache keys.
+
+    One per IPv6 /64, as in deploy/nginx.conf: a single connection usually holds a
+    whole /64, and each of its addresses would otherwise get a fresh limit.
+    """
+
+    try:
+        address = ipaddress.ip_address(ip_address)
+    except ValueError:
+        pass  # "unknown"
+    else:
+        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is None:
+            ip_address = str(ipaddress.ip_network((address, 64), strict=False))
 
     secret = str(
         getattr(settings, "RATE_LIMIT_HMAC_SECRET", "")

@@ -1,11 +1,14 @@
 {% extends "admin/base_site.html" %}
 {% block content %}
 <h1>Review anonymous report</h1>
-<p><strong>Route:</strong> {{ object.route }}</p>
+<p><strong>Route:</strong>
+  <a href="{% url 'owner_admin:catalogue_route_change' object.route_id %}">{{ object.route }}</a>
+  ({{ object.route.get_lifecycle_display }})</p>
 <p><strong>Reason:</strong> {{ object.get_reason_display }}</p>
 <p><strong>Message:</strong></p>
 <blockquote>{{ object.message|linebreaks }}</blockquote>
-<p><strong>Status:</strong> {{ object.get_status_display }}</p>
+{% if object.contact_email %}<p><strong>Contact:</strong> <a href="mailto:{{ object.contact_email }}">{{ object.contact_email }}</a></p>
+{% endif %}<p><strong>Status:</strong> {{ object.get_status_display }}</p>
 <form method="post">{% csrf_token %}
   <fieldset class="module aligned">
     <div class="form-row"><label for="id_decision">Decision</label>
@@ -16,6 +19,8 @@
         <option value="duplicate">Mark duplicate</option>
         <option value="close">Close without action</option>
       </select>
+      <div class="help">A decision only closes the report. Accepting a removal request takes you to
+        the form that removes the route.</div>
     </div>
     <div class="form-row"><label for="id_reason">Reason</label>
       <textarea id="id_reason" name="reason" required rows="5" cols="80"></textarea>

@@ -45,6 +45,15 @@ function Harness({
 afterEach(cleanup)
 
 describe('RouteFilters', () => {
+  it('takes a climb typed with its unit or a space', () => {
+    const onUpdate = vi.fn()
+    render(<Harness onUpdate={onUpdate} />)
+    fireEvent.click(screen.getByRole('button', { name: copy.filterAscent }))
+    fireEvent.change(screen.getByLabelText(copy.climbTo), { target: { value: '1 200 m' } })
+    expect(onUpdate).toHaveBeenLastCalledWith('max_ascent_m', '1200')
+    expect(screen.getByRole('button', { name: /≤ 1,200 m/ })).toBeInTheDocument()
+  })
+
   it('stores kilometres as metres and keeps the typed draft', () => {
     const onUpdate = vi.fn()
     render(<Harness onUpdate={onUpdate} />)

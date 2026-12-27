@@ -44,6 +44,10 @@ export function SidebarFooter({
         ·{' '}
         <a href="https://cycling.waymarkedtrails.org/" target="_blank" rel="noreferrer">
           Waymarked Trails
+        </a>{' '}
+        ·{' '}
+        <a href="https://www.geonames.org/" target="_blank" rel="noreferrer">
+          GeoNames
         </a>
       </span>
     </footer>

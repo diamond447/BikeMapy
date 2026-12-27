@@ -177,7 +177,6 @@ def _route(
         checksum=f"parity-{slug}",
         storage_key=f"gpx/parity-{slug}.gpx" if storage_key is None else storage_key,
         normalized_geometry=line if full_geometry else None,
-        simplified_geometry=line,
         distance_m=Decimal(distance_m),
         ascent_m=Decimal(ascent_m),
         elevation_profile=elevation_profile or [],
@@ -415,6 +414,11 @@ def filter_catalogue(catalogue: None) -> dict[str, int]:
         "search=pepa",
         "search=Jizerky",
         "search=Šumava",
+        "search=sumav",
+        "search=prehrad OKRUH",
+        "search=ohoutovic",
+        "search=pep",
+        "search=100% _",
         'search="kolem přehrady" -kras',
         "search=Kohoutovice&limit=0",
         "search=okruh&limit=1",
@@ -444,6 +448,7 @@ def filter_catalogue(catalogue: None) -> dict[str, int]:
         # Errors, in Django's order.
         "year=1989",
         "year=abc",
+        "search=" + "a" * 201,
         "search=x&max_elevation=high&thread=x",
         "search=x&min_distance_m=%20",
         "thread=seven",
@@ -470,6 +475,12 @@ def test_the_filtered_viewports_tell_the_routes_apart(
     assert slugs("year=2020") == ["lake-loop", "new-year"]
     assert slugs("year=2021") == ["after-new-year"]
     assert slugs("search=Moravský kras") == ["karst"]
+    # Half-typed and without accents; every word has to match.
+    assert slugs("search=moravsk kra") == ["karst"]
+    assert slugs("search=moravsky KRAS") == ["karst"]
+    assert slugs("search=moravsky xyzzy") == []
+    # A word has to begin a word: "les" must not find "singlespeed".
+    assert slugs("search=oravsk") == []
     assert slugs("min_distance_m=18000.5") == ["lake-loop", "new-year"]
     assert slugs("min_distance_m=18000.51") == ["lake-loop"]
 
@@ -1068,7 +1079,6 @@ def test_parameters_read_as_python_reads_them(
         f"{ROUTES}?min_distance=1e999999",
         f"{THREADS}?near=1_6,49",
         f"{VIEWPORT}?{BRNO}&zoom=%EF%BC%91%EF%BC%92",
-        f"{ROUTES}?search=" + "a" * 201,
         # DRF's format negotiation.
         f"{ROUTES}?format=json",
         # Path segments Django's converters would not match.

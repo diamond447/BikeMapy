@@ -8,46 +8,22 @@ COMPOSE="${COMPOSE:-$(dirname "$0")/compose.sh}"
 GPX_VOLUME="${GPX_VOLUME:-bikemapy_gpx_data}"
 POSTGRES_DB="${POSTGRES_DB:-bikemapy}"
 POSTGRES_USER="${POSTGRES_USER:-bikemapy}"
-# Only the services of the active model; lean mode has no worker, beat or Redis.
-active_services() { $COMPOSE config --services | grep -xE "$1" | tr '\n' ' '; }
-writers="$(active_services 'backend|worker|beat')"
 mkdir -p "$BACKUP_DIR"
 BACKUP_DIR="$(cd "$BACKUP_DIR" && pwd -P)"
 failure_marker="$BACKUP_DIR/backup-failed-${BACKUP_ID}"
-services_stopped=0
-# On failure, restart the image that was serving, not a selected candidate.
-previous_backend_image=""
-backend_container="$($COMPOSE ps -q backend 2>/dev/null || true)"
-if [[ -n "$backend_container" ]]; then
-  previous_backend_image="$(docker inspect --format '{{.Config.Image}}' "$backend_container" 2>/dev/null || true)"
-fi
-restart_services() {
-  if (( services_stopped )); then
-    services_stopped=0
-    if [[ -z "$previous_backend_image" ]]; then
-      echo "WARNING: no previously running backend image was found; leaving writers stopped" >&2
-      return 0
-    fi
-    if ! BIKEMAPY_BACKEND_IMAGE="$previous_backend_image" $COMPOSE up -d --force-recreate $writers proxy; then
-      echo "WARNING: failed to restart services after backup" >&2
-      return 1
-    fi
-  fi
-}
 on_failure() {
+  rm -f "$BACKUP_DIR/db-${BACKUP_ID}.dump.part" "$BACKUP_DIR/gpx-${BACKUP_ID}.tar.gz.part"
   printf 'backup_id=%s\nfailed_at=%s\n' "$BACKUP_ID" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$failure_marker"
   echo "Backup failed; see $failure_marker" >&2
 }
-on_error() {
-  on_failure
-  restart_services || true
-}
-trap on_error ERR
-trap restart_services EXIT
+trap on_failure ERR
 db_file="$BACKUP_DIR/db-${BACKUP_ID}.dump"
 gpx_file="$BACKUP_DIR/gpx-${BACKUP_ID}.tar.gz"
-services_stopped=1
-$COMPOSE stop $writers
+# Docker would create a missing volume and archive it empty.
+docker volume inspect "$GPX_VOLUME" >/dev/null
+# The site keeps running: pg_dump reads one consistent snapshot, and a GPX file is
+# written before the row that names it and never changed. Archived after the dump,
+# the files therefore cover every row in it.
 $COMPOSE exec -T db pg_dump --username="$POSTGRES_USER" --format=custom \
   --file="/backup/db-${BACKUP_ID}.dump.part" "$POSTGRES_DB"
 # The archive root is the volume root (/app/storage in production). Keep

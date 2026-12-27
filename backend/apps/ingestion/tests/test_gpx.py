@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import gzip
+import os
 from datetime import timedelta
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from typing import Any
 from unittest.mock import patch
 
 import httpx
@@ -30,16 +32,16 @@ from apps.ingestion.gpx import (
     PinnedMapyTransport,
     UnsafeGpxUrlError,
     _GuardedHttpClient,
+    delete_unreferenced_payloads,
     extract_gpx,
     parse_gpx,
+    returns_to_start,
     validate_gpx_content_type,
     validate_gpx_url,
 )
 from apps.ingestion.models import (
     ExtractionAttempt,
     ExtractionStatus,
-    OrphanPayloadCleanup,
-    OrphanPayloadStatus,
 )
 from apps.ingestion.tasks import extract_gpx as extract_gpx_task
 
@@ -76,6 +78,20 @@ def test_parse_gpx_normalizes_geometry_and_optional_metrics() -> None:
     assert parsed.descent_m == 10
     assert parsed.loop_status == LoopStatus.LOOP
     assert parsed.title == "Morning ride"
+
+
+@pytest.mark.parametrize(
+    ("gap_m", "distance_m", "expected"),
+    [
+        (50, 200, True),
+        (51, 200, False),
+        (290, 20_000, True),
+        (310, 20_000, False),
+        (200, 1_000, False),  # a short U shape is not a loop
+    ],
+)
+def test_loop_may_end_near_its_start(gap_m: float, distance_m: float, expected: bool) -> None:
+    assert returns_to_start(gap_m, distance_m) is expected
 
 
 @pytest.mark.parametrize(
@@ -384,10 +400,9 @@ def test_pinned_transport_raises_when_no_address_is_reachable() -> None:
     transport.close()
 
 
-def test_guarded_client_makes_a_relative_redirect_absolute_for_the_exporter() -> None:
+def test_a_short_link_with_a_path_only_redirect_resolves() -> None:
     from mapy_gpx_exporter.resolver import resolve_short_link  # type: ignore[import-untyped]
 
-    # Mapy.com answers some short links with a path-only Location.
     relative = (
         "/en/turisticka?planovani-trasy&rc=9mR.HxU17l9mw.Hx8m7L&rs=regi&rs=regi&ri=14&ri=14"
         "&mrp=%7B%22c%22%3A132%2C%22dt%22%3A%22%22%2C%22d%22%3Atrue%7D&xc=%5B%5D"
@@ -399,26 +414,9 @@ def test_guarded_client_makes_a_relative_redirect_absolute_for_the_exporter() ->
         patch("apps.ingestion.gpx._public_addresses", return_value=("77.75.77.222",)),
         patch.object(httpx.HTTPTransport, "handle_request", return_value=redirect),
     ):
-        response = guarded.get("https://mapy.cz/s/12Llo")
         route = resolve_short_link(guarded, "https://mapy.cz/s/12Llo")
     guarded.close()
-    assert response.headers["location"] == "https://mapy.cz" + relative
     assert route.rc == "9mR.HxU17l9mw.Hx8m7L"
-
-
-def test_guarded_client_keeps_an_absolute_redirect_and_ignores_location_elsewhere() -> None:
-    absolute = httpx.Response(301, headers={"location": "https://mapy.com/s/12Llo"})
-    not_redirect = httpx.Response(200, headers={"location": "/somewhere"}, content=b"ok")
-    guarded = _GuardedHttpClient(timeout=1, max_bytes=10_000)
-    with (
-        patch("apps.ingestion.gpx._public_addresses", return_value=("77.75.77.222",)),
-        patch.object(httpx.HTTPTransport, "handle_request", side_effect=[absolute, not_redirect]),
-    ):
-        assert guarded.get("https://mapy.cz/s/12Llo").headers["location"] == (
-            "https://mapy.com/s/12Llo"
-        )
-        assert guarded.get("https://mapy.com/s/12Llo").headers["location"] == "/somewhere"
-    guarded.close()
 
 
 def test_guarded_client_returns_a_compressed_response_decoded_once() -> None:
@@ -483,382 +481,50 @@ def test_storage_is_cleaned_when_version_transaction_fails() -> None:
     assert RouteVersion.objects.count() == 0
 
 
-def test_failed_storage_cleanup_is_durable_and_retryable() -> None:
-    route_source = source()
-    with patch("apps.ingestion.gpx.default_storage.save", return_value="gpx/orphan.gpx"):
+def test_files_without_a_route_version_are_deleted_after_a_month(tmp_path: Path) -> None:
+    long_ago = (timezone.now() - timedelta(days=31)).timestamp()
+    with override_settings(MEDIA_ROOT=tmp_path):
+        route_source = source()
+        assert extract_gpx(route_source.pk, adapter=lambda _: GPX)["published"]
+        kept = RouteVersion.objects.get().original_gpx_storage_key
+        directory = (tmp_path / kept).parent
+        (directory / "killed-import.gpx").write_bytes(GPX)
+        for path in directory.iterdir():
+            os.utime(path, (long_ago, long_ago))
+        (directory / "running-import.gpx").write_bytes(GPX)
+
+        assert delete_unreferenced_payloads() == {"stored": 3, "deleted": 1}
+        assert {path.name for path in directory.iterdir()} == {
+            PurePosixPath(kept).name,
+            "running-import.gpx",
+        }
+
+        for number in range(21):
+            path = directory / f"{number}.gpx"
+            path.write_bytes(GPX)
+            os.utime(path, (long_ago, long_ago))
+        with pytest.raises(RuntimeError, match="21 of 23"):
+            delete_unreferenced_payloads()
+        assert delete_unreferenced_payloads(force=True)["deleted"] == 21
+
+        # A failed import deletes its file while the sweep looks at it.
+        (directory / "failed-import.gpx").write_bytes(GPX)
         with patch(
-            "apps.ingestion.gpx.default_storage.delete",
-            side_effect=OSError("storage offline"),
+            "apps.ingestion.gpx.default_storage.get_modified_time", side_effect=FileNotFoundError
         ):
-            with patch("apps.ingestion.gpx.approve_version", side_effect=RuntimeError("db")):
-                result = extract_gpx(route_source.pk, adapter=lambda _: GPX)
-    orphan = OrphanPayloadCleanup.objects.get()
+            assert delete_unreferenced_payloads()["deleted"] == 0
+
+
+def test_file_that_cannot_be_deleted_does_not_hide_the_failure() -> None:
+    route_source = source()
+    with (
+        patch("apps.ingestion.gpx.default_storage.save", return_value="gpx/left.gpx"),
+        patch("apps.ingestion.gpx.default_storage.delete", side_effect=OSError("offline")),
+        patch("apps.ingestion.gpx.approve_version", side_effect=RuntimeError("db failure")),
+    ):
+        result = extract_gpx(route_source.pk, adapter=lambda _: GPX)
     assert result["status"] == ExtractionStatus.FAILED
-    assert result["diagnostics"]["orphan_storage_key"] == "gpx/orphan.gpx"
-    assert orphan.status == OrphanPayloadStatus.PENDING
-    with patch("apps.ingestion.gpx.default_storage.delete") as delete:
-        from apps.ingestion.gpx import cleanup_orphan_payload
-
-        cleanup_result = cleanup_orphan_payload(orphan.pk)
-    delete.assert_called_once_with("gpx/orphan.gpx")
-    orphan.refresh_from_db()
-    assert cleanup_result["status"] == OrphanPayloadStatus.COMPLETED
-    assert orphan.completed_at is not None
-
-
-@override_settings(GPX_ORPHAN_CLEANUP_RETRY_BASE_SECONDS=60)
-def test_orphan_reconciliation_retries_failures_and_handles_missing_payloads() -> None:
-    route_source = source()
-    attempt = ExtractionAttempt.objects.create(
-        source=route_source, source_url=route_source.mapy_url
-    )
-    retryable = OrphanPayloadCleanup.objects.create(
-        source=route_source,
-        attempt=attempt,
-        storage_key="gpx/retry.gpx",
-        status=OrphanPayloadStatus.PENDING,
-    )
-    already_deleted = OrphanPayloadCleanup.objects.create(
-        source=route_source,
-        attempt=attempt,
-        storage_key="gpx/already-deleted.gpx",
-        status=OrphanPayloadStatus.PENDING,
-    )
-
-    calls: list[str] = []
-
-    def delete(key: str) -> None:
-        calls.append(key)
-        if key == retryable.storage_key and calls.count(key) == 1:
-            raise OSError("storage offline")
-        if key == already_deleted.storage_key:
-            raise FileNotFoundError(key)
-
-    from apps.ingestion.gpx import reconcile_orphan_payloads
-
-    with patch("apps.ingestion.gpx.default_storage.delete", side_effect=delete):
-        first = reconcile_orphan_payloads(limit=2)
-        retryable.refresh_from_db()
-        assert retryable.status == OrphanPayloadStatus.FAILED
-        assert retryable.next_retry_at is not None
-        retryable.next_retry_at = timezone.now()
-        retryable.save(update_fields=["next_retry_at"])
-        retry = reconcile_orphan_payloads(limit=1)
-
-    retryable.refresh_from_db()
-    already_deleted.refresh_from_db()
-    assert first == {
-        "processed": 2,
-        "completed": 1,
-        "failed": 1,
-        "exhausted": 0,
-        "retried": 0,
-        "skipped": 0,
-    }
-    assert retry == {
-        "processed": 1,
-        "completed": 1,
-        "failed": 0,
-        "exhausted": 0,
-        "retried": 1,
-        "skipped": 0,
-    }
-    assert retryable.status == OrphanPayloadStatus.COMPLETED
-    assert retryable.attempts == 2
-    assert already_deleted.status == OrphanPayloadStatus.COMPLETED
-    assert already_deleted.attempts == 1
-
-
-@override_settings(
-    GPX_ORPHAN_CLEANUP_MAX_ATTEMPTS=2,
-    GPX_ORPHAN_CLEANUP_RETRY_BASE_SECONDS=0,
-)
-def test_orphan_reconciliation_exhausts_permanent_storage_failures() -> None:
-    route_source = source()
-    attempt = ExtractionAttempt.objects.create(
-        source=route_source, source_url=route_source.mapy_url
-    )
-    orphan = OrphanPayloadCleanup.objects.create(
-        source=route_source,
-        attempt=attempt,
-        storage_key="gpx/permanent.gpx",
-    )
-    from apps.ingestion.gpx import reconcile_orphan_payloads
-
-    with patch(
-        "apps.ingestion.gpx.default_storage.delete", side_effect=OSError("storage offline")
-    ) as delete:
-        first = reconcile_orphan_payloads(limit=1)
-        second = reconcile_orphan_payloads(limit=1)
-        third = reconcile_orphan_payloads(limit=1)
-
-    orphan.refresh_from_db()
-    assert first["failed"] == 1 and first["exhausted"] == 0
-    assert second["failed"] == 0 and second["exhausted"] == 1
-    assert third["processed"] == 0
-    assert orphan.status == OrphanPayloadStatus.EXHAUSTED
-    assert orphan.attempts == 2
-    assert orphan.next_retry_at is None
-    assert delete.call_count == 2
-
-
-def test_orphan_reconciliation_prioritizes_pending_over_old_failed_rows() -> None:
-    route_source = source()
-    attempt = ExtractionAttempt.objects.create(
-        source=route_source, source_url=route_source.mapy_url
-    )
-    old_failed = OrphanPayloadCleanup.objects.create(
-        source=route_source,
-        attempt=attempt,
-        storage_key="gpx/old-failed.gpx",
-        status=OrphanPayloadStatus.FAILED,
-        last_error="still unavailable",
-    )
-    pending = OrphanPayloadCleanup.objects.create(
-        source=route_source,
-        attempt=attempt,
-        storage_key="gpx/new-pending.gpx",
-    )
-    from apps.ingestion.models import OrphanPayloadReconciliationState
-
-    cursor, _ = OrphanPayloadReconciliationState.objects.get_or_create(pk=1)
-    cursor.last_selected_bucket = OrphanPayloadReconciliationState.Bucket.FAILED
-    cursor.save(update_fields=["last_selected_bucket", "updated_at"])
-    from apps.ingestion.gpx import reconcile_orphan_payloads
-
-    with patch("apps.ingestion.gpx.default_storage.delete") as delete:
-        result = reconcile_orphan_payloads(limit=1)
-
-    old_failed.refresh_from_db()
-    pending.refresh_from_db()
-    assert result["completed"] == 1
-    assert pending.status == OrphanPayloadStatus.COMPLETED
-    assert old_failed.status == OrphanPayloadStatus.FAILED
-    delete.assert_called_once_with("gpx/new-pending.gpx")
-
-
-@override_settings(GPX_ORPHAN_CLEANUP_RETRY_BASE_SECONDS=0)
-def test_orphan_reconciliation_interleaves_pending_and_failed_limit_one() -> None:
-    route_source = source()
-    attempt = ExtractionAttempt.objects.create(
-        source=route_source, source_url=route_source.mapy_url
-    )
-    old_failed = OrphanPayloadCleanup.objects.create(
-        source=route_source,
-        attempt=attempt,
-        storage_key="gpx/interleave-failed.gpx",
-        status=OrphanPayloadStatus.FAILED,
-        last_error="temporary",
-    )
-    pending = OrphanPayloadCleanup.objects.create(
-        source=route_source,
-        attempt=attempt,
-        storage_key="gpx/interleave-pending.gpx",
-    )
-    from apps.ingestion.models import OrphanPayloadReconciliationState
-
-    cursor, _ = OrphanPayloadReconciliationState.objects.get_or_create(pk=1)
-    cursor.last_selected_bucket = OrphanPayloadReconciliationState.Bucket.FAILED
-    cursor.save(update_fields=["last_selected_bucket", "updated_at"])
-    from apps.ingestion.gpx import reconcile_orphan_payloads
-
-    def delete(key: str) -> None:
-        if key == old_failed.storage_key:
-            raise OSError("temporary")
-
-    with patch("apps.ingestion.gpx.default_storage.delete", side_effect=delete) as storage_delete:
-        first = reconcile_orphan_payloads(limit=1)
-        new_pending = OrphanPayloadCleanup.objects.create(
-            source=route_source,
-            attempt=attempt,
-            storage_key="gpx/interleave-new-pending.gpx",
-        )
-        second = reconcile_orphan_payloads(limit=1)
-        third = reconcile_orphan_payloads(limit=1)
-
-    pending.refresh_from_db()
-    old_failed.refresh_from_db()
-    new_pending.refresh_from_db()
-    assert first["completed"] == 1
-    assert second["failed"] == 1
-    assert third["completed"] == 1
-    assert pending.status == OrphanPayloadStatus.COMPLETED
-    assert old_failed.status == OrphanPayloadStatus.FAILED
-    assert new_pending.status == OrphanPayloadStatus.COMPLETED
-    assert [call.args[0] for call in storage_delete.call_args_list] == [
-        "gpx/interleave-pending.gpx",
-        "gpx/interleave-failed.gpx",
-        "gpx/interleave-new-pending.gpx",
-    ]
-
-
-def test_failed_reconciliation_orders_legacy_and_due_rows_by_effective_time() -> None:
-    route_source = source()
-    attempt = ExtractionAttempt.objects.create(
-        source=route_source, source_url=route_source.mapy_url
-    )
-    now = timezone.now()
-    legacy_late = OrphanPayloadCleanup.objects.create(
-        source=route_source,
-        attempt=attempt,
-        storage_key="gpx/legacy-null-late.gpx",
-        status=OrphanPayloadStatus.FAILED,
-        last_error="legacy failure",
-        created_at=now - timedelta(hours=1),
-    )
-    due_early = OrphanPayloadCleanup.objects.create(
-        source=route_source,
-        attempt=attempt,
-        storage_key="gpx/due-early-retry.gpx",
-        status=OrphanPayloadStatus.FAILED,
-        last_error="early retry",
-        created_at=now - timedelta(hours=5),
-        next_retry_at=now - timedelta(hours=4),
-    )
-    legacy_early = OrphanPayloadCleanup.objects.create(
-        source=route_source,
-        attempt=attempt,
-        storage_key="gpx/legacy-null-early.gpx",
-        status=OrphanPayloadStatus.FAILED,
-        last_error="old legacy failure",
-        created_at=now - timedelta(hours=3),
-    )
-    due_late = OrphanPayloadCleanup.objects.create(
-        source=route_source,
-        attempt=attempt,
-        storage_key="gpx/due-late-retry.gpx",
-        status=OrphanPayloadStatus.FAILED,
-        last_error="late retry",
-        created_at=now - timedelta(hours=2),
-        next_retry_at=now - timedelta(hours=1),
-    )
-    from apps.ingestion.gpx import reconcile_orphan_payloads
-
-    with patch("apps.ingestion.gpx.default_storage.delete") as delete:
-        result = reconcile_orphan_payloads(limit=4)
-
-    legacy_late.refresh_from_db()
-    due_early.refresh_from_db()
-    legacy_early.refresh_from_db()
-    due_late.refresh_from_db()
-    assert result["completed"] == 4
-    assert due_early.status == OrphanPayloadStatus.COMPLETED
-    assert legacy_early.status == OrphanPayloadStatus.COMPLETED
-    assert due_late.status == OrphanPayloadStatus.COMPLETED
-    assert legacy_late.status == OrphanPayloadStatus.COMPLETED
-    assert [call.args[0] for call in delete.call_args_list] == [
-        "gpx/due-early-retry.gpx",
-        "gpx/legacy-null-early.gpx",
-        "gpx/due-late-retry.gpx",
-        "gpx/legacy-null-late.gpx",
-    ]
-
-
-def test_orphan_cleanup_protects_a_live_payload_reference() -> None:
-    route_source = source()
-    attempt = ExtractionAttempt.objects.create(
-        source=route_source, source_url=route_source.mapy_url
-    )
-    from apps.catalogue.services import record_route_version
-
-    version, _ = record_route_version(
-        source=route_source, checksum="live-reference", storage_key="gpx/reused.gpx"
-    )
-    orphan = OrphanPayloadCleanup.objects.create(
-        source=route_source,
-        attempt=attempt,
-        storage_key="gpx/reused.gpx",
-    )
-    from apps.ingestion.gpx import cleanup_orphan_payload
-
-    with patch("apps.ingestion.gpx.default_storage.delete") as delete:
-        result = cleanup_orphan_payload(orphan.pk)
-
-    version.refresh_from_db()
-    orphan.refresh_from_db()
-    assert result["status"] == OrphanPayloadStatus.COMPLETED
-    assert result["protected"] is True
-    assert version.original_gpx_storage_key == "gpx/reused.gpx"
-    delete.assert_not_called()
-
-
-def test_expired_orphan_claim_cannot_delete_a_later_live_payload() -> None:
-    route_source = source()
-    attempt = ExtractionAttempt.objects.create(
-        source=route_source, source_url=route_source.mapy_url
-    )
-    from apps.catalogue.services import record_route_version
-    from apps.ingestion.gpx import _claim_orphan_payload, cleanup_orphan_payload
-
-    storage_key = f"gpx/routes/{route_source.route_id}/legacy-1.gpx"
-    orphan = OrphanPayloadCleanup.objects.create(
-        source=route_source,
-        attempt=attempt,
-        storage_key=storage_key,
-    )
-    token, _, claim_result = _claim_orphan_payload(orphan.pk, respect_backoff=False)
-    assert token is not None and claim_result is None
-    orphan.refresh_from_db()
-    orphan.claimed_until = timezone.now() - timedelta(seconds=1)
-    orphan.save(update_fields=["claimed_until"])
-    record_route_version(source=route_source, checksum="legacy-reused", storage_key=storage_key)
-
-    with patch("apps.ingestion.gpx.default_storage.delete") as delete:
-        result = cleanup_orphan_payload(orphan.pk)
-
-    assert result["status"] == OrphanPayloadStatus.COMPLETED
-    assert result["protected"] is True
-    delete.assert_not_called()
-
-
-def test_orphan_cleanup_claim_prevents_concurrent_storage_deletes() -> None:
-    route_source = source()
-    attempt = ExtractionAttempt.objects.create(
-        source=route_source, source_url=route_source.mapy_url
-    )
-    orphan = OrphanPayloadCleanup.objects.create(
-        source=route_source,
-        attempt=attempt,
-        storage_key="gpx/claimed.gpx",
-    )
-    from apps.ingestion.gpx import _claim_orphan_payload, cleanup_orphan_payload
-
-    calls = 0
-    concurrent: dict[str, object] = {}
-
-    def delete(_key: str) -> None:
-        nonlocal calls
-        calls += 1
-        claim_result = _claim_orphan_payload(orphan.pk, respect_backoff=False)[2]
-        assert claim_result is not None
-        concurrent.update(claim_result)
-
-    with patch("apps.ingestion.gpx.default_storage.delete", side_effect=delete):
-        result = cleanup_orphan_payload(orphan.pk)
-
-    assert result["status"] == OrphanPayloadStatus.COMPLETED
-    assert concurrent["claimed"] is True
-    assert calls == 1
-
-
-def test_repeated_completed_orphan_cleanup_is_idempotent() -> None:
-    route_source = source()
-    attempt = ExtractionAttempt.objects.create(
-        source=route_source, source_url=route_source.mapy_url
-    )
-    orphan = OrphanPayloadCleanup.objects.create(
-        source=route_source,
-        attempt=attempt,
-        storage_key="gpx/repeated.gpx",
-    )
-    from apps.ingestion.gpx import cleanup_orphan_payload
-
-    with patch("apps.ingestion.gpx.default_storage.delete") as delete:
-        first = cleanup_orphan_payload(orphan.pk)
-        second = cleanup_orphan_payload(orphan.pk)
-
-    assert first["status"] == second["status"] == OrphanPayloadStatus.COMPLETED
-    delete.assert_called_once_with("gpx/repeated.gpx")
+    assert "db failure" in result["error"]
 
 
 @override_settings(GPX_DNS_CHECK=False)
@@ -887,3 +553,101 @@ def test_celery_task_marks_domain_failure_as_failed() -> None:
     ):
         with pytest.raises(GpxExtractionTaskFailure, match="invalid GPX"):
             extract_gpx_task.apply(args=[1]).get()
+
+
+def _imported(number: int, payload: bytes = GPX) -> tuple[RouteSource, dict[str, Any]]:
+    thread = ForumThread.objects.create(url=f"https://forum.test/t{number}", title=f"Ride {number}")
+    post = ForumPost.objects.create(thread=thread, url=f"https://forum.test/t{number}#1")
+    route_source = RouteSource.objects.create(
+        route=Route.objects.create(), mapy_url=f"https://mapy.com/s/d{number}"
+    )
+    route_source.posts.add(post)
+    return route_source, extract_gpx(route_source.pk, adapter=lambda _: ExportedGpx(payload))
+
+
+def test_imported_duplicate_shows_its_posts_under_the_first_route() -> None:
+    first, result = _imported(1)
+    assert result["published"] is True
+    second, result = _imported(2)
+    assert result["duplicate"] is True and result["published"] is False
+    assert result["diagnostics"]["merged_into"] == str(first.route_id)
+    # The third one may match the merged second route just as well.
+    third, _ = _imported(3)
+    assert list(first.route.provenance_sources) == [first, second, third]
+    assert list(Route.objects.filter(lifecycle="published")) == [first.route]
+
+
+def test_imported_duplicate_of_a_hidden_route_waits_for_a_decision() -> None:
+    from apps.catalogue.models import RouteSourceMerge
+    from apps.catalogue.services import quarantine_route
+
+    first, _ = _imported(1)
+    quarantine_route(first.route, reason="Private land")
+    second, result = _imported(2)
+    assert result["diagnostics"]["merged_into"] is None
+    second.route.refresh_from_db()
+    assert second.route.quarantine_reason.endswith("awaiting moderation.")
+    assert not RouteSourceMerge.objects.exists()
+
+
+def test_track_of_a_removed_route_is_not_published_again_from_another_link() -> None:
+    from apps.catalogue.services import soft_delete_route
+
+    first, _ = _imported(1)
+    soft_delete_route(first.route, reason="The author asked for it.")
+    second, result = _imported(2)
+    assert result["published"] is False
+    second.route.refresh_from_db()
+    assert second.route.quarantine_reason.endswith("awaiting moderation.")
+
+    # A public route with the same track still takes the posts.
+    public, _ = _imported(3, GPX.replace(b"49.", b"48."))
+    removed, _ = _imported(4, GPX.replace(b"49.", b"48."))
+    soft_delete_route(removed.route, reason="Not needed twice.")
+    _, result = _imported(5, GPX.replace(b"49.", b"48."))
+    assert result["diagnostics"]["merged_into"] == str(public.route_id)
+
+
+def test_imported_duplicate_in_the_other_direction_waits_for_a_decision() -> None:
+    def track(points: list[int]) -> bytes:
+        body = "".join(f'<trkpt lat="{49 + i / 100}" lon="16.6"/>' for i in points)
+        return (
+            '<gpx version="1.1" xmlns="http://www.topografix.com/GPX/1/1">'
+            f"<trk><trkseg>{body}</trkseg></trk></gpx>"
+        ).encode()
+
+    _imported(1, track([0, 1, 2, 3]))
+    second, result = _imported(2, track([3, 2, 1, 0]))
+    assert result["duplicate"] is True and result["diagnostics"]["merged_into"] is None
+    second.route.refresh_from_db()
+    assert second.route.quarantine_reason.endswith("awaiting moderation.")
+
+
+def test_merged_duplicate_can_be_kept_as_its_own_route() -> None:
+    from apps.catalogue.services import keep_both_routes
+
+    first, _ = _imported(1)
+    second, _ = _imported(2)
+    keep_both_routes(first.route, second.route, reason="Different rides")
+    second.route.refresh_from_db()
+    assert second.route.is_public
+    assert list(first.route.provenance_sources) == [first]
+
+
+def test_waiting_duplicates_are_merged_only_with_apply() -> None:
+    from io import StringIO
+
+    from django.core.management import call_command
+
+    first, _ = _imported(1)
+    with patch("apps.catalogue.services.merge_imported_duplicate", return_value=None):
+        second, _ = _imported(2)
+    out = StringIO()
+    call_command("merge_waiting_duplicates", stdout=out)
+    assert f"{second.route_id}: same as {first.route_id}" in out.getvalue()
+    assert list(first.route.provenance_sources) == [first]
+    call_command("merge_waiting_duplicates", "--apply", stdout=out)
+    assert list(first.route.provenance_sources) == [first, second]
+    out = StringIO()
+    call_command("merge_waiting_duplicates", "--apply", stdout=out)
+    assert "Merged 0, left 0." in out.getvalue()

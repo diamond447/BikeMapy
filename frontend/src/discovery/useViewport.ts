@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 
+import type { ExpressionSpecification } from 'maplibre-gl'
+
 import { apiClient } from '../api/client'
 import type { Filters, ViewState, ViewportResponse } from './types'
 import { snapshotFilter } from './routeSnapshot'
@@ -18,6 +20,11 @@ export function useViewport(
   thread: number | null = null,
   /** The route snapshot is loaded: it draws the map, without requests, where it can. */
   snapshotAvailable = false,
+  /**
+   * Route id to the snapshot's feature id, with the static catalogue: it names every
+   * route a search or thread matches, so the snapshot draws those too.
+   */
+  featureIds: Map<string, number> | null = null,
 ) {
   const [state, setState] = useState<{
     data: ViewportResponse | null
@@ -110,12 +117,12 @@ export function useViewport(
         if (error || !data) throw new Error(copy.mapUnavailable)
         setState({ data, loading: false, error: null, zoomedOut: false })
       })
-      .catch((error: unknown) => {
+      .catch(() => {
         if (mountedRef.current && active && requestIdRef.current === requestId)
           setState((current) => ({
             ...current,
             loading: false,
-            error: error instanceof Error ? error.message : copy.mapUnavailable,
+            error: copy.mapUnavailable,
           }))
       })
       .finally(() => {
@@ -139,6 +146,16 @@ export function useViewport(
     view.longitude,
     view.zoom,
   ])
+  const { data } = state
+  const matchFilter = useMemo<ExpressionSpecification | null>(() => {
+    if (snapshot || !featureIds || !data) return null
+    const matches = data.routes.flatMap(({ id }) => featureIds.get(id) ?? [])
+    return ['in', ['id'], ['literal', matches]]
+  }, [data, featureIds, snapshot])
   /** snapshotFilter: the snapshot draws the map, filtered by this; null: the API does. */
-  return { ...state, snapshotFilter: mapFilter }
+  return {
+    ...state,
+    data: matchFilter ? null : data,
+    snapshotFilter: mapFilter ?? matchFilter,
+  }
 }

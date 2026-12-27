@@ -24,8 +24,12 @@ export function formatKilometres(value: string | number | null | undefined, lang
  * list and detail show the thread as the name and the first forum post as the byline.
  */
 export function routeHeading(route: Route, language: Language): { name: string; byline: string } {
-  const [name, rest = ''] = route.title.split(' — ')
   const post = route.sources[0]?.posts[0]
+  const thread = post?.thread_title
+  const [name, rest = ''] =
+    thread && route.title.startsWith(`${thread} — `)
+      ? [thread, route.title.slice(thread.length + 3)]
+      : route.title.split(' — ')
   if (!post?.author) return { name, byline: rest }
   const date = post.posted_at
     ? new Intl.DateTimeFormat(language === 'cs' ? 'cs-CZ' : 'en-GB', {
@@ -37,6 +41,18 @@ export function routeHeading(route: Route, language: Language): { name: string; 
 
 export function hasMetric(value: string | null | undefined): value is string {
   return value !== null && value !== undefined && value !== '' && Number.isFinite(Number(value))
+}
+
+export function formatMetres(value: string | number | null | undefined, language: Language) {
+  const format = new Intl.NumberFormat(language === 'cs' ? 'cs-CZ' : 'en-GB', {
+    maximumFractionDigits: 0,
+  })
+  return `${format.format(Number(value))} m`
+}
+
+/** Mapy.com exports some routes without heights: they come with no climb and no descent. */
+export function hasElevation({ ascent_m, descent_m }: Pick<Route, 'ascent_m' | 'descent_m'>) {
+  return hasMetric(ascent_m) && (Number(ascent_m) > 0 || Number(descent_m) > 0)
 }
 
 export function routeStatus(status: string, copy: Copy): string {
@@ -139,6 +155,14 @@ export function ElevationProfile({
   )
 }
 
+/** Some of the forum's threads moved to MTBiker; a post's address says where it is. */
+export function forumNames(route: Pick<Route, 'sources'>): string {
+  const names = route.sources.flatMap(({ posts }) =>
+    posts.map(({ url }) => (/^https?:\/\/(www\.)?mtbiker\./.test(url) ? 'MTBiker' : 'Bike-Forum')),
+  )
+  return [...new Set(names)].join(', ') || 'Bike-Forum'
+}
+
 export function RouteSources({
   route,
   copy,
@@ -154,7 +178,7 @@ export function RouteSources({
   const several = route.sources.length > 1
   return (
     <section className="source-section" aria-labelledby="route-sources-title">
-      <h3 id="route-sources-title">{copy.forumSource}</h3>
+      <h3 id="route-sources-title">{copy.forumSource(forumNames(route))}</h3>
       {route.sources.length ? (
         <ul className="source-list">
           {route.sources.map((source) => (

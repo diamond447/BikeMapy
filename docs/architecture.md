@@ -17,9 +17,8 @@ apps live in `backend/apps/`:
 A `Route` is the stable public identity (UUID plus a readable slug). Each
 `RouteSource` is one Mapy.com link found in a forum post and belongs to one
 route. Every import of a source creates an immutable `RouteVersion` with the
-normalized geometry, a simplified geometry, distance, elevation and a
-500-point elevation profile. A route is public only when it is `published`
-and has a `current_approved_version`.
+normalized geometry, distance, elevation and a 500-point elevation profile. A
+route is public only when it is `published` and has a `current_approved_version`.
 
 Moderation actions run in transactions and append a `ModerationDecision`
 with the actor, reason and before/after state. Source URLs and versions are
@@ -59,7 +58,12 @@ Default thresholds (`ROUTE_*` settings):
 
 - **Duplicate:** at most 10 % length difference, 25 m mean and 100 m maximum
   alignment distance. The duplicate route is quarantined and its payload is
-  removed; its source, evidence and audit trail remain.
+  removed after 7 days, so a restore until then keeps the GPX; its source,
+  evidence and audit trail remain. On import its posts are
+  shown under the public route it repeats (`merge_imported_duplicate`); it waits
+  for a decision when that route is not public or goes the other way. "Keep both"
+  in the administration undoes the merge, except for the removed payload, and
+  `merge_waiting_duplicates` handles duplicates imported before this was automatic.
 - **Variant:** any other pair with a score of at least 0.55. Variants stay
   separate public routes and are linked to each other.
 
@@ -80,8 +84,8 @@ Two derived products are rebuilt from the approved versions:
 
 From `SPATIAL_ROUTE_LINES_MIN_ZOOM` on, at every zoom by default, a viewport
 answers with route lines: with about a thousand routes the whole country fits in
-one response, and the frontend draws them thin and translucent when zoomed out,
-so busy areas darken where routes overlap. Below the lowest browse zoom the
+one response, and the frontend draws them as solid lines, widest with the whole
+country in view. Below the lowest browse zoom the
 zoom-6 line stands in. Raise the setting to bring the heatmap back for far-out
 views if the catalogue grows past the route limit of one response.
 
@@ -120,7 +124,7 @@ pages that loaded an older `current.json`; a page that asks for a pruned one
 falls back to the viewport API.
 
 The tiles take the same stored lines as the viewport API: the closest browse
-zoom at or below the tile's zoom, else the version's simplified line (the API
+zoom at or below the tile's zoom, else the version's full line (the API
 leaves out a route without browse lines). MapLibre draws a fractional zoom from
 the tiles below it, so between x.5 and x+1 the snapshot can draw a coarser line
 than the API, which rounds the zoom. A line shorter than a pixel drops out of a
@@ -128,6 +132,30 @@ tile, so very short routes (under 400 m at zoom 7, mostly two-point tracks)
 are missing at low zooms, where the API draws a dot; the default 5 km minimum
 hides them anyway. `SPATIAL_ROUTE_LINES_MIN_ZOOM` does not apply: the snapshot
 has lines at every zoom.
+
+### Static catalogue
+
+The site can also run without the public API. `manage.py export_static_catalogue
+<directory>` writes the whole public catalogue as files: `index/<hash>.json` with
+every route's list fields and a coarse line, `r/<id>.<hash>.json` with a route's
+detail and full geometry, the approved GPX files, the route snapshot in `snapshot/`,
+`pages.json` with the name of every route, and `current.json`, which names the index.
+A rebuild writes only what changed and deletes what no public route needs. About 1,900 routes take 8 seconds and make an index of 250 KB (brotli).
+
+A frontend built with `VITE_STATIC_CATALOGUE_URL` answers its API requests from
+that index (`src/api/staticCatalogue.ts`) and reads the route snapshot from
+`snapshot/` next to it. A Pages Function makes the HTML page of a route
+(`/trasa/<thread>/<id>`, `functions/catalogue.ts`) from its file in the bucket, and
+another the sitemap from `pages.json`, so publishing needs no build of the site. Search
+ignores diacritics, unlike the API's. The product event counters need a server and
+are off in this mode.
+
+Route reports go to a Pages Function of the site at the API's own path
+(`functions/api/v1/routes/[id]/reports.ts`). It checks Turnstile and puts the report
+into a private R2 bucket; `deploy/collect-reports.sh` moves the reports from there into
+the review queue of the administration (`manage.py import_reports`). The database
+machine only makes outgoing connections, and the function can read neither the
+catalogue nor the reports of others.
 
 The frontend loads `current.json` and `ids.json`, checks `current.json` again
 every ten minutes (new ids only for a new version), and draws the routes
@@ -140,6 +168,13 @@ groups always come from the API. The map waits up to 1.5 seconds for the
 snapshot before it asks the API, and keeps the lines it has until the new ones
 are drawn, in both directions. `VITE_ROUTE_SNAPSHOT=false` keeps the map on the
 API.
+
+## Town search
+
+Typing a town in the search field offers "<town> and surroundings", which moves
+the map there and clears the text; Enter does it for a whole name. The towns are
+`frontend/src/discovery/places.csv`, about 7,800 around Czechia and Slovakia,
+a cut of GeoNames (CC BY 4.0) with the Czech names of the big cities. The page loads the list with the first use of the field and looks towns up itself.
 
 ## Administration and reports
 

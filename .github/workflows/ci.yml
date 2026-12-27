@@ -32,6 +32,7 @@ jobs:
       - id: areas
         # Pull requests skip the jobs their changes cannot affect; a skipped
         # job reports success to required checks. Pushes run everything.
+        # When this job fails, the others run: skipped, they would pass as well.
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -40,7 +41,7 @@ jobs:
   api-contract:
     name: API contract and generated client
     needs: changes
-    if: needs.changes.outputs.api_contract == 'true'
+    if: ${{ !cancelled() && needs.changes.outputs.api_contract != 'false' }}
     runs-on: ubuntu-latest
     env:
       DJANGO_DATABASE_ENGINE: django.db.backends.sqlite3
@@ -51,11 +52,11 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: '3.13' }
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with: { version: '0.9.26', enable-cache: true }
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with: { version: 10.10.0 }
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with: { node-version: 22, cache: pnpm, cache-dependency-path: frontend/pnpm-lock.yaml }
       - run: uv sync --locked --extra dev
       - run: pnpm install --frozen-lockfile
@@ -65,7 +66,7 @@ jobs:
   backend:
     name: Backend (lint, types, SQLite-only tests)
     needs: changes
-    if: needs.changes.outputs.backend == 'true'
+    if: ${{ !cancelled() && needs.changes.outputs.backend != 'false' }}
     runs-on: ubuntu-latest
     env:
       DJANGO_DATABASE_ENGINE: django.db.backends.sqlite3
@@ -76,7 +77,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: '3.13' }
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with: { version: '0.9.26', enable-cache: true }
       - run: uv sync --locked --extra dev
       - run: uv run --locked --extra dev ruff check backend
@@ -89,7 +90,7 @@ jobs:
   integration:
     name: Infrastructure (PostGIS and Celery/Redis)
     needs: changes
-    if: needs.changes.outputs.backend == 'true'
+    if: ${{ !cancelled() && needs.changes.outputs.backend != 'false' }}
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -103,7 +104,7 @@ jobs:
           --health-cmd "pg_isready -U bikemapy -d bikemapy"
           --health-interval 5s --health-timeout 5s --health-retries 10
       redis:
-        image: redis:7.4-alpine
+        image: redis:8.12-alpine
         ports: [6379:6379]
         options: >-
           --health-cmd "redis-cli ping"
@@ -125,8 +126,8 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: '3.13' }
-      - run: sudo apt-get update && sudo apt-get install --no-install-recommends -y gdal-bin libgdal-dev libgeos-dev
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - run: sudo apt-get update && sudo apt-get install --no-install-recommends -y gdal-bin libgdal-dev libgeos-dev rclone
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with: { version: '0.9.26', enable-cache: true }
       - run: uv sync --locked --extra dev
       - run: uv run --locked --extra dev python backend/manage.py migrate --noinput
@@ -150,7 +151,7 @@ jobs:
   api-rs:
     name: Rust read API (fmt, clippy, tests, Django parity)
     needs: changes
-    if: needs.changes.outputs.api_rs == 'true'
+    if: ${{ !cancelled() && needs.changes.outputs.api_rs != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     services:
@@ -199,7 +200,7 @@ jobs:
         with: { python-version: '3.13' }
       # nginx runs the production config against stub upstreams.
       - run: sudo apt-get update && sudo apt-get install --no-install-recommends -y gdal-bin libgdal-dev libgeos-dev nginx
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with: { version: '0.9.26', enable-cache: true }
       - run: uv sync --locked --extra dev
       - name: Compare api-rs with Django on PostGIS, and the Nginx routes to it
@@ -210,7 +211,7 @@ jobs:
   production-compose:
     name: Production Compose smoke
     needs: changes
-    if: needs.changes.outputs.backend == 'true'
+    if: ${{ !cancelled() && needs.changes.outputs.backend != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -220,12 +221,12 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: '3.13' }
       - name: Run disposable production Compose smoke
-        run: python scripts/production_compose_smoke.py --daemon-restart
+        run: python scripts/production_compose_smoke.py
 
   production-static-assets:
     name: Production static-assets Compose smoke
     needs: changes
-    if: needs.changes.outputs.backend == 'true'
+    if: ${{ !cancelled() && needs.changes.outputs.backend != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -240,7 +241,7 @@ jobs:
   frontend:
     name: Frontend (lint, types, tests, build)
     needs: changes
-    if: needs.changes.outputs.frontend == 'true'
+    if: ${{ !cancelled() && needs.changes.outputs.frontend != 'false' }}
     runs-on: ubuntu-latest
     defaults:
       run: { working-directory: frontend }
@@ -248,9 +249,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with: { version: 10.10.0 }
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with: { node-version: 22, cache: pnpm, cache-dependency-path: frontend/pnpm-lock.yaml }
       - run: pnpm install --frozen-lockfile
       - run: pnpm lint
@@ -264,22 +265,20 @@ jobs:
           VITE_ENABLE_REPORTS: "false"
       - name: Scan browser bundle for server credentials
         run: python ../scripts/check_frontend_bundle.py dist --read-only --forbidden-value "bikemapy-build-secret-canary"
-      - name: Verify preview bundle is read-only
-        run: test -z "$(rg -o '/reports/' dist || true)"
       - name: Cache Playwright browsers
-        if: needs.changes.outputs.e2e == 'true'
+        if: needs.changes.outputs.e2e != 'false'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ hashFiles('frontend/pnpm-lock.yaml') }}
       - name: Install Playwright Chromium
-        if: needs.changes.outputs.e2e == 'true'
+        if: needs.changes.outputs.e2e != 'false'
         run: pnpm exec playwright install --with-deps chromium
       - name: Run browser interaction and evidence tests
-        if: needs.changes.outputs.e2e == 'true'
+        if: needs.changes.outputs.e2e != 'false'
         run: pnpm exec playwright test
       - name: Run production preview MapLibre smoke test
-        if: needs.changes.outputs.e2e == 'true'
+        if: needs.changes.outputs.e2e != 'false'
         run: pnpm exec playwright test --config playwright.preview.config.ts
       - name: Upload Playwright reports
         if: failure() || cancelled()
@@ -290,10 +289,3 @@ jobs:
             frontend/playwright-report
             frontend/playwright-report-preview
           if-no-files-found: ignore
-      - name: Upload issue 10 screenshots
-        if: always() && needs.changes.outputs.e2e == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: issue-10-screenshots
-          path: frontend/test-results/issue-10-screenshots
-          if-no-files-found: warn

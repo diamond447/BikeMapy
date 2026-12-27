@@ -63,7 +63,14 @@ export function reportsEnabled(value: string | undefined): boolean {
 
 /** Fail a production build before it can produce an unsafe browser artifact. */
 export function validateProductionBuildEnvironment(environment: BuildEnvironment): void {
-  validateApiOrigin(environment.VITE_API_URL)
+  const catalogue = environment.VITE_STATIC_CATALOGUE_URL?.trim()
+  if (catalogue) {
+    if (!/^https:\/\/[^?#]+\/$/.test(catalogue)) {
+      throw new Error('VITE_STATIC_CATALOGUE_URL must be an HTTPS URL ending in /')
+    }
+  } else {
+    validateApiOrigin(environment.VITE_API_URL)
+  }
   if (
     reportsEnabled(environment.VITE_ENABLE_REPORTS) &&
     !environment.VITE_TURNSTILE_SITE_KEY?.trim()

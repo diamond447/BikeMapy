@@ -13,9 +13,11 @@ from uuid import uuid4
 
 from django.conf import settings
 from django.db import transaction
+from django.db.models import Count, Q
 from django.utils import timezone
 
 from apps.catalogue.models import (
+    ModerationDecision,
     ProcessingStatus,
     Route,
     RouteLifecycle,
@@ -41,10 +43,28 @@ def _processing_timeout() -> int:
     return max(1, int(getattr(settings, "GPX_PROCESSING_TIMEOUT", 1800)))
 
 
-def _eligible(source: RouteSource) -> bool:
+def _eligible(source: RouteSource, *, quarantined: bool = False) -> bool:
+    """Whether to download the source.
+
+    A failed link check does not count: it may have been a short outage, nothing checks an
+    old thread's links again, and the attempt limit bounds the downloads anyway. The owner's
+    "Mark unavailable" does count.
+    """
+
     return (
-        source.route.lifecycle == RouteLifecycle.PUBLISHED
-        and source.source_status != SourceStatus.UNAVAILABLE
+        (
+            source.route.lifecycle == RouteLifecycle.PUBLISHED
+            or (quarantined and source.route.lifecycle == RouteLifecycle.QUARANTINED)
+        )
+        and not (
+            source.source_status == SourceStatus.UNAVAILABLE
+            and ModerationDecision.objects.filter(
+                route_id=source.route_id,
+                action=ModerationDecision.Action.SOURCE_UNAVAILABLE,
+                actor__isnull=False,
+                metadata__after__source_id=source.pk,
+            ).exists()
+        )
         and not SourceDenylistEntry.objects.filter(source_url=source.mapy_url, active=True).exists()
     )
 
@@ -57,17 +77,18 @@ def _latest_attempt(source_id: int) -> ExtractionAttempt | None:
     )
 
 
-def _provider_attempt_count(source_id: int) -> int:
-    """Count attempts that reached the provider."""
+# Attempts that reached the provider.
+_PROVIDER_STATUSES = (
+    ExtractionStatus.PROCESSING,
+    ExtractionStatus.SUCCEEDED,
+    ExtractionStatus.FAILED,
+    ExtractionStatus.SUPERSEDED,
+)
 
+
+def _provider_attempt_count(source_id: int) -> int:
     return ExtractionAttempt.objects.filter(
-        source_id=source_id,
-        status__in=[
-            ExtractionStatus.PROCESSING,
-            ExtractionStatus.SUCCEEDED,
-            ExtractionStatus.FAILED,
-            ExtractionStatus.SUPERSEDED,
-        ],
+        source_id=source_id, status__in=_PROVIDER_STATUSES
     ).count()
 
 
@@ -209,6 +230,34 @@ def queue_manual_retry(source_ids: set[int] | list[int]) -> dict[str, int]:
     return {"queued": queued, "skipped": skipped}
 
 
+def queue_reimport(source_ids: set[int]) -> int:
+    """Import again sources that already succeeded; a changed file becomes a new version.
+
+    A quarantined route stays hidden, and its new version shows whether it is a duplicate.
+    """
+
+    queued = 0
+    for source_id in sorted(source_ids):
+        with transaction.atomic():
+            source = (
+                RouteSource.objects.select_for_update().select_related("route").get(pk=source_id)
+            )
+            latest = _latest_attempt(source.pk)
+            if not _eligible(source, quarantined=True) or (
+                latest is not None
+                and latest.status in {ExtractionStatus.QUEUED, ExtractionStatus.PROCESSING}
+            ):
+                continue
+            ExtractionAttempt.objects.create(
+                source=source,
+                source_url=source.mapy_url,
+                status=ExtractionStatus.QUEUED,
+                attempt_number=(latest.attempt_number + 1) if latest else 1,
+            )
+            queued += 1
+    return queued
+
+
 def reconcile_extraction_queue(*, limit: int = 100) -> dict[str, int | str]:
     """Retry bounded pending/failed dispatches without resetting history."""
 
@@ -279,14 +328,26 @@ def reconcile_extraction_queue(*, limit: int = 100) -> dict[str, int | str]:
 
     remaining = max(0, dispatch_budget - dispatched)
     if remaining:
+        # Only sources dispatch_source_extraction would accept: those it always skips
+        # would otherwise fill every batch, oldest first, and nothing else would be retried.
         candidates = (
-            RouteSource.objects.select_related("route")
+            RouteSource.objects.annotate(
+                provider_attempts=Count(
+                    "extraction_attempts",
+                    filter=Q(extraction_attempts__status__in=_PROVIDER_STATUSES),
+                )
+            )
             .filter(
                 processing_status__in=[
                     ProcessingStatus.DISCOVERED,
                     ProcessingStatus.FAILED,
                     ProcessingStatus.BLOCKED,
-                ]
+                ],
+                route__lifecycle=RouteLifecycle.PUBLISHED,
+                provider_attempts__lt=_max_attempts(),
+            )
+            .exclude(
+                mapy_url__in=SourceDenylistEntry.objects.filter(active=True).values("source_url")
             )
             .exclude(extraction_attempts__status=ExtractionStatus.QUEUED)
             .exclude(extraction_attempts__status=ExtractionStatus.PROCESSING)

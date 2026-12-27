@@ -9,11 +9,10 @@ from django.contrib import admin, messages
 from django.core.exceptions import ValidationError
 from django.http import HttpRequest, HttpResponse, HttpResponseRedirect
 from django.template.response import TemplateResponse
-from django.urls import path, reverse
+from django.urls import path, re_path, reverse
 from django.utils.html import format_html, format_html_join
 
 from apps.accounts.admin import owner_admin_site
-from apps.ingestion.models import OrphanPayloadCleanup
 
 from .models import (
     Category,
@@ -138,8 +137,9 @@ class RouteAdmin(OwnerModelAdmin):
                 self.admin_site.admin_view(self.metadata_view),
                 name="catalogue_route_metadata",
             ),
-            path(
-                "<path:object_id>/<str:action>/",
+            # Only its own actions: any other word would hide change/ and history/ below.
+            re_path(
+                r"^(?P<object_id>[^/]+)/(?P<action>soft-remove|restore)/$",
                 self.admin_site.admin_view(self.lifecycle_view),
                 name="catalogue_route_lifecycle_action",
             ),
@@ -321,7 +321,6 @@ class RouteVersionAdmin(OwnerModelAdmin):
         "payload_removed_at",
         "payload_removal_reason",
         "normalized_geometry",
-        "simplified_geometry",
         "distance_m",
         "ascent_m",
         "descent_m",
@@ -606,7 +605,7 @@ class SourceDenylistEntryAdmin(OwnerModelAdmin):
 def _geometry(version: RouteVersion | None) -> dict[str, Any] | None:
     if version is None:
         return None
-    value: Any = version.normalized_geometry or version.simplified_geometry
+    value: Any = version.normalized_geometry
     if value is None:
         return None
     if hasattr(value, "geojson"):
@@ -735,26 +734,6 @@ class ModerationDecisionAdmin(OwnerModelAdmin):
 
     def has_delete_permission(self, request: HttpRequest, obj: Any = None) -> bool:
         return False
-
-
-@admin.register(OrphanPayloadCleanup, site=owner_admin_site)
-class OrphanPayloadCleanupAdmin(OwnerModelAdmin):
-    """Read-only operational visibility for failed GPX payload cleanup."""
-
-    list_display = (
-        "storage_key",
-        "status",
-        "attempts",
-        "last_error",
-        "next_retry_at",
-        "claimed_until",
-        "created_at",
-        "last_attempt_at",
-        "completed_at",
-    )
-    list_filter = ("status", "created_at", "last_attempt_at")
-    search_fields = ("storage_key", "last_error", "source__mapy_url", "attempt__source_url")
-    readonly_fields = tuple(field.name for field in OrphanPayloadCleanup._meta.fields)
 
 
 for model in (

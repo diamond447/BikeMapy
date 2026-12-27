@@ -44,6 +44,7 @@ class CrawlTask(models.Model):
     class Kind(models.TextChoices):
         INCREMENTAL = "incremental", "Incremental"
         BACKFILL = "backfill", "Historical backfill"
+        THREAD = "thread", "One thread, added by the owner"
 
     kind = models.CharField(max_length=20, choices=Kind.choices, default=Kind.INCREMENTAL)
     status = models.CharField(

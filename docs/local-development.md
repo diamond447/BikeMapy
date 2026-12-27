@@ -62,6 +62,9 @@ docker compose exec backend python -c \
   'from apps.ingestion.tasks import backfill_bikeforum; print(backfill_bikeforum.delay("https://www.bike-forum.cz/forum", max_pages=20).get(timeout=120))'
 ```
 
+To import a single thread, add its address on the Pipeline page of the admin; a
+backfill from a thread also walks the category it belongs to.
+
 Keep the default two-second request interval unless the forum owner agrees to
 another. Parser fixtures are in `backend/apps/ingestion/tests/fixtures/`.
 

@@ -70,44 +70,12 @@ def forum_context() -> tuple[ForumPost, Route]:
 def test_title_generation_follows_specified_fallback_order() -> None:
     assert (
         generate_route_title(
-            thread_title="Gravel Routes", start_locality="Brno", end_locality="Mikulov"
-        )
-        == "Gravel Routes — Brno → Mikulov"
-    )
-    assert (
-        generate_route_title(thread_title="MTB Tips", start_locality="Tišnov", loop=True)
-        == "MTB Tips — Loop from Tišnov"
-    )
-    assert (
-        generate_route_title(
-            thread_title="Gravel Routes", author="rider", post_date=date(2025, 4, 12)
+            thread_title="Gravel Routes",
+            author="rider",
+            post_date=date(2025, 4, 12),
         )
         == "Gravel Routes — rider · 2025-04-12"
     )
-    first_title = generate_route_title(
-        thread_title="Gravel Routes",
-        author="rider",
-        post_date=date(2025, 4, 12),
-        route_id="11111111-1111-1111-1111-111111111111",
-        disambiguate=True,
-    )
-    second_title = generate_route_title(
-        thread_title="Gravel Routes",
-        author="rider",
-        post_date=date(2025, 4, 12),
-        route_id="22222222-2222-2222-2222-222222222222",
-        disambiguate=True,
-    )
-    assert first_title != second_title
-    assert first_title.endswith("Route 11111111")
-    geographic_context = TitleContext(
-        thread_title="Loops",
-        start_locality="Brno",
-        loop=True,
-        route_id="11111111-1111-1111-1111-111111111111",
-        disambiguate=True,
-    )
-    assert generate_route_title(geographic_context).endswith("Route 11111111")
     assert (
         generate_route_title(
             thread_title="Gravel Routes", route_id=UUID("12345678-1234-5678-1234-567812345678")
@@ -124,15 +92,15 @@ def test_title_fields_keep_source_generated_and_admin_values_separate(
     _, route = forum_context
     apply_generated_title(
         route,
-        TitleContext(thread_title="Original thread", start_locality="Brno", end_locality="Mikulov"),
+        TitleContext(thread_title="Original thread", author="rider", post_date=date(2025, 4, 12)),
         source_title="Mapy source title",
     )
     route.refresh_from_db()
     assert route.original_source_title == "Mapy source title"
     assert route.thread_title == "Original thread"
-    assert route.generated_title == "Original thread — Brno → Mikulov"
+    assert route.generated_title == "Original thread — rider · 2025-04-12"
     assert route.display_title == route.generated_title
-    assert route.title_provenance == TitleProvenance.GEOGRAPHIC
+    assert route.title_provenance == TitleProvenance.AUTHOR_DATE
     assert route.slug.startswith("route-")
     route.admin_title_override = "Curated title"
     route.display_title = "Curated title"

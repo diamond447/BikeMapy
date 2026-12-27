@@ -122,7 +122,7 @@ def _tile_sql() -> str:
     browse = connection.ops.quote_name(RouteBrowseGeometry._meta.db_table)
     version = connection.ops.quote_name(RouteVersion._meta.db_table)
     # Each line takes the closest stored zoom at or below the tile's (else the
-    # version's simplified line), as the viewport API does. A tile gets every line
+    # version's full line), as the viewport API does. A tile gets every line
     # that crosses it or its buffer.
     return f"""
 WITH public_routes(i, version_id) AS (
@@ -134,7 +134,7 @@ lines AS (
           WHERE browse.version_id = public_routes.version_id
             AND browse.zoom = ANY(%(browse_zooms)s) AND browse.zoom <= %(browse_zoom)s
           ORDER BY browse.zoom DESC LIMIT 1),
-        version.simplified_geometry), 3857) AS geom
+        version.normalized_geometry), 3857) AS geom
     FROM public_routes JOIN {version} version ON version.id = public_routes.version_id
 ),
 -- Short pieces keep each piece's tile range tight: a long line's own box would
@@ -214,7 +214,7 @@ def _bounds(versions: list[int]) -> tuple[float, float, float, float]:
                         AND browse.zoom = ANY(%(browse_zooms)s)
                         AND browse.zoom <= %(browse_zoom)s
                       ORDER BY browse.zoom DESC LIMIT 1),
-                    version.simplified_geometry), 4326)) AS e
+                    version.normalized_geometry), 4326)) AS e
                 FROM {version} version WHERE version.id = ANY(%(versions)s::bigint[])
             ) extent
             """,
@@ -355,7 +355,9 @@ def _lock(root: Path) -> Iterator[bool]:
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
-def build_route_snapshot(*, force: bool = False, root: Path | None = None) -> SnapshotResult:
+def build_route_snapshot(
+    *, force: bool = False, root: Path | None = None, keep: int | None = None
+) -> SnapshotResult:
     """Write a new snapshot when the public routes changed since the current one.
 
     Cheap when nothing changed: one query over the public routes. Needs PostGIS.
@@ -422,7 +424,7 @@ def build_route_snapshot(*, force: bool = False, root: Path | None = None) -> Sn
                 separators=(",", ":"),
             ).encode(),
         )
-        _prune(root, max(int(settings.ROUTE_SNAPSHOT_KEEP), 1), version)
+        _prune(root, max(int(settings.ROUTE_SNAPSHOT_KEEP), 1) if keep is None else keep, version)
     logger.info(
         "route snapshot %s built: %d routes, %d tiles, %d bytes",
         version,

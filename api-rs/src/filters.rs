@@ -46,8 +46,7 @@ pub struct Filters {
     pub(crate) bbox: Option<[f64; 4]>,
 }
 
-/// Longer searches (hundreds of OR terms cost seconds) are left to Django,
-/// which throttles them, so a few cannot hold api-rs's small pool.
+/// `MAX_SEARCH_CHARS` in views_routes.py.
 pub const MAX_SEARCH_CHARS: usize = 200;
 
 /// `filter_routes`: every filter it reads, validated in its order.
@@ -62,7 +61,9 @@ pub fn parse(query: &[(String, String)]) -> Result<Filters, Rejection> {
         .as_ref()
         .is_some_and(|search| search.chars().count() > MAX_SEARCH_CHARS)
     {
-        return Err(Rejection::NotImplemented("searches this long"));
+        return Err(Rejection::BadRequest(format!(
+            "search must have at most {MAX_SEARCH_CHARS} characters"
+        )));
     }
     if let Some(year) = stripped(query, "year") {
         let year = integer(&year, "year")?;
@@ -162,7 +163,12 @@ fn push_search_matches(sql: &mut QueryBuilder<'_, Postgres>, search: &str, threa
         .push_bind(search.to_owned())
         .push(" OR t.locality % ")
         .push_bind(search.to_owned())
-        .push(")");
+        .push(
+            " OR catalogue_contains_words(COALESCE(t.title, '') || ' ' \
+             || COALESCE(t.locality, ''), ",
+        )
+        .push_bind(search.to_owned())
+        .push("))");
     } else {
         sql.push(
             "p.author_id IN (SELECT a.id FROM catalogue_forumauthor a WHERE \
@@ -172,7 +178,9 @@ fn push_search_matches(sql: &mut QueryBuilder<'_, Postgres>, search: &str, threa
         .push_bind(search.to_owned())
         .push(") OR a.username % ")
         .push_bind(search.to_owned())
-        .push(")");
+        .push(" OR catalogue_contains_words(COALESCE(a.username, ''), ")
+        .push_bind(search.to_owned())
+        .push("))");
     }
 }
 
@@ -187,7 +195,14 @@ pub fn push_filters(sql: &mut QueryBuilder<'_, Postgres>, filters: &Filters) {
         .push(") OR r.display_title % ")
         .push_bind(search.clone())
         .push(" OR r.generated_title % ")
-        .push_bind(search.clone());
+        .push_bind(search.clone())
+        // Half-typed words and words without accents (migration 0011).
+        .push(
+            " OR catalogue_contains_words(COALESCE(r.display_title, '') || ' ' \
+             || COALESCE(r.generated_title, '') || ' ' || COALESCE(r.thread_title, ''), ",
+        )
+        .push_bind(search.clone())
+        .push(")");
         // Threads and authors first, then routes through IN, as in Django.
         for threads in [true, false] {
             sql.push(
@@ -270,10 +285,8 @@ pub fn push_filters(sql: &mut QueryBuilder<'_, Postgres>, filters: &Filters) {
         .push(")");
     }
     if let Some(bbox) = filters.bbox {
-        sql.push(" AND (ST_Intersects(v.normalized_geometry, ");
+        sql.push(" AND ST_Intersects(v.normalized_geometry, ");
         push_envelope(sql, bbox);
-        sql.push(") OR (v.normalized_geometry IS NULL AND ST_Intersects(v.simplified_geometry, ");
-        push_envelope(sql, bbox);
-        sql.push(")))");
+        sql.push(")");
     }
 }
