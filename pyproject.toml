@@ -23,6 +23,7 @@ dependencies = [
   "mapy-gpx-exporter[frpc]>=0.2.4,<0.3",
   "sentry-sdk[django]>=2,<3",
   "whitenoise>=6.9,<7",
+  "pmtiles>=3.8,<4",
 ]
 
 [project.optional-dependencies]
@@ -75,6 +76,8 @@ plugins = ["mypy_django_plugin.main"]
 strict = true
 warn_unreachable = true
 exclude = "backend/.*/migrations/"
+# Typed package whose functions carry no annotations.
+untyped_calls_exclude = ["pmtiles"]
 
 [[tool.mypy.overrides]]
 module = ["allauth.*"]

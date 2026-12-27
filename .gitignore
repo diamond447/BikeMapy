@@ -27,6 +27,7 @@ __pycache__/
 htmlcov/
 staticfiles/
 storage/
+/snapshot/
 launch-evidence/
 openapi.yaml
 api-rs/target/
