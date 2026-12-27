@@ -97,10 +97,6 @@ test('desktop atlas keeps one 360px working sidebar and captures evidence', asyn
     width: number
   }
   expect(Math.abs(projected.x - projected.width / 2)).toBeLessThan(projected.width * 0.15)
-  await page.screenshot({
-    path: 'test-results/screenshots/catalogue-desktop.png',
-    animations: 'disabled',
-  })
 })
 
 test('mobile atlas keeps the map visible while the sheet has three reachable positions', async ({
@@ -116,10 +112,6 @@ test('mobile atlas keeps the map visible while the sheet has three reachable pos
     'data-position',
     'collapsed',
   )
-  await page.screenshot({
-    path: 'test-results/screenshots/catalogue-mobile.png',
-    animations: 'disabled',
-  })
   await sheetToggle.click()
   await expect(page.locator('[data-testid="sheet-position"]')).toHaveAttribute(
     'data-position',
@@ -153,8 +145,4 @@ test('mobile atlas keeps the map visible while the sheet has three reachable pos
       Number.parseFloat(await mobileLanguage.evaluate((node) => getComputedStyle(node).fontSize)),
     )
     .toBeGreaterThanOrEqual(12)
-  await page.screenshot({
-    path: 'test-results/screenshots/catalogue-mobile-detail.png',
-    animations: 'disabled',
-  })
 })

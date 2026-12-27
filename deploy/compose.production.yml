@@ -10,14 +10,17 @@ services:
     environment:
       BIKEMAPY_DEPLOYMENT_MODE: production
       DJANGO_DEBUG: ${DJANGO_DEBUG:?Set DJANGO_DEBUG=false in the production environment}
-    # Refuse to start against an unmigrated schema.
+    # Refuse to start against an unmigrated schema. The statement timeout keeps a
+    # few slow queries (also those api-rs gave up on) from holding every worker;
+    # it is set on this command only, so `compose exec` tasks have no limit.
     command:
       - /bin/sh
       - -c
       - >-
         echo 'migration preflight: checking applied schema' >&2 &&
         python backend/manage.py migrate --check --noinput &&
-        exec gunicorn config.wsgi:application
+        exec env PGOPTIONS='-c statement_timeout=${WEB_STATEMENT_TIMEOUT_MS:-15000}'
+        gunicorn config.wsgi:application
         --logger-class config.gunicorn.JsonGunicornLogger --bind 0.0.0.0:8000
         --workers ${WEB_WORKERS:-3} --timeout ${GUNICORN_TIMEOUT:-110}
         --error-logfile -
@@ -28,6 +31,8 @@ services:
       # The static route map (manage.py build_route_snapshot); outside gpx_data, so
       # backups leave out what the database rebuilds.
       - route_snapshot:/app/snapshot
+      # publish-static-catalogue.sh leaves its state here and takes requests from the admin.
+      - ../publish:/app/publish
     # No fixed address: `run --rm` starts more containers from this service.
     networks:
       default: {}
@@ -126,7 +131,7 @@ services:
     logging: *default-log-rotation
 
   redis:
-    image: redis:7.4-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    image: redis:8.12-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
     restart: unless-stopped
     mem_limit: 256m
     command: redis-server --appendonly yes
@@ -140,7 +145,7 @@ services:
     logging: *default-log-rotation
 
   proxy:
-    image: nginx:1.29-alpine@sha256:5616878291a2eed594aee8db4dade5878cf7edcb475e59193904b198d9b830de
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     restart: unless-stopped
     mem_limit: 128m
     entrypoint: ["/bin/sh", "/usr/local/bin/nginx-json-entrypoint.sh"]

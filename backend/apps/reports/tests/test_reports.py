@@ -1,8 +1,10 @@
 # mypy: disable-error-code="import-untyped"
 
+import json
 import os
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any, cast
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -11,8 +13,10 @@ import pytest
 from allauth.socialaccount.models import SocialAccount
 from django.conf import settings
 from django.contrib.auth import get_user_model
-from django.core.cache import cache
+from django.core.cache import cache, caches
 from django.core.cache.backends.redis import RedisCache
+from django.core.management import CommandError, call_command
+from django.db import connection
 from django.test import Client, RequestFactory, override_settings
 from django.utils import timezone
 
@@ -124,6 +128,42 @@ def test_daily_limit_is_independent_from_hourly_limit() -> None:
         assert check_rate_limits("203.0.113.31").allowed
         assert check_rate_limits("203.0.113.31").allowed
         assert not check_rate_limits("203.0.113.31").allowed
+
+
+def test_lean_mode_keeps_the_windows_open_after_the_first_attempt() -> None:
+    lean_cache = {
+        "default": {
+            "BACKEND": "django.core.cache.backends.db.DatabaseCache",
+            "LOCATION": settings.DATABASE_CACHE_TABLE,
+        }
+    }
+    with (
+        override_settings(
+            CACHES=lean_cache, REPORT_RATE_LIMIT_HOURLY=3, REPORT_RATE_LIMIT_DAILY=10
+        ),
+        patch("apps.reports.services.time", Mock(time=lambda: 20_000 * 86400 + 600)),
+    ):
+        backend = caches.create_connection("default")
+        for _ in range(3):
+            assert check_rate_limits("203.0.113.32", cache_backend=backend).allowed
+        limited = check_rate_limits("203.0.113.32", cache_backend=backend)
+    assert (limited.allowed, limited.retry_after) == (False, 3000)
+    # Django's own `incr` would leave the default timeout, five minutes.
+    with connection.cursor() as cursor:
+        cursor.execute(
+            f"SELECT count(*) FROM {settings.DATABASE_CACHE_TABLE} WHERE expires > %s",  # noqa: S608
+            [datetime.now(UTC).replace(tzinfo=None) + timedelta(minutes=45)],
+        )
+        assert cursor.fetchone()[0] == 2
+
+
+def test_one_ipv6_network_is_one_client() -> None:
+    first = rate_limit_identifier("2001:db8:1:2::10")
+    assert rate_limit_identifier("2001:db8:1:2:aaaa:bbbb:cccc:dddd") == first
+    assert rate_limit_identifier("2001:db8:1:3::10") != first
+    assert rate_limit_identifier("::ffff:203.0.113.1") != rate_limit_identifier(
+        "::ffff:203.0.113.2"
+    )
 
 
 def test_turnstile_adapter_is_testable_and_validates_provider_response() -> None:
@@ -315,3 +355,41 @@ def test_owner_report_admin_requires_github_and_can_decide(route: Route) -> None
         )
     assert response.status_code == 302
     assert Report.objects.get(pk=report.pk).status == Report.Status.REJECTED
+
+
+def test_collected_reports_enter_the_review_queue_once(route: Route, tmp_path: Path) -> None:
+    report = {
+        "route": str(route.pk),
+        "reason": "author_removal",
+        "message": "Please remove my name from this route.",
+        "contact_email": "rider@example.test",
+        "submitted_at": "2026-12-23T18:30:00.000Z",
+    }
+    for name in ("a", "b"):
+        (tmp_path / f"{name}.json").write_text(json.dumps(report))
+    call_command("import_reports", tmp_path)
+    stored = Report.objects.get()
+    assert stored.status == Report.Status.PENDING
+    assert stored.submitted_at.isoformat() == "2026-12-23T18:30:00+00:00"
+    assert stored.contact_email == "rider@example.test"
+    assert stored.audit_events.get().event == "submitted"
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_report_that_cannot_be_imported_is_kept(route: Route, tmp_path: Path) -> None:
+    (tmp_path / "broken.json").write_text("{")
+    (tmp_path / "unknown.json").write_text(
+        json.dumps(
+            {
+                "route": str(uuid4()),
+                "reason": "other",
+                "message": "A route that is not there.",
+                "submitted_at": "2026-12-23T18:30:00Z",
+            }
+        )
+    )
+    # The id of no route at all is somebody's invention: dropped, not kept for ever.
+    with pytest.raises(CommandError, match="broken.json$"):
+        call_command("import_reports", tmp_path)
+    assert [path.name for path in tmp_path.iterdir()] == ["broken.json"]
+    assert not Report.objects.exists()

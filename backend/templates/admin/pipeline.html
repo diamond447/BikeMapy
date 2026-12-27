@@ -20,6 +20,30 @@
 <p class="hint">Generated {{ overview.generated_at|date:"Y-m-d H:i" }}. Reload the page to refresh.</p>
 <div class="pipeline">
 
+  <div class="module" id="pipeline-threads">
+    <h2>Add routes from a forum thread</h2>
+    <form method="post" action="{% url 'owner_admin:pipeline_add_thread' %}">{% csrf_token %}
+      <input type="url" name="url" size="70" required aria-label="Forum thread address"
+             placeholder="https://www.bike-forum.cz/forum/...">
+      <input type="submit" value="Add thread">
+    </form>
+    <p class="hint">Imports every Mapy link of all its pages, and nothing the thread links to. Add it again to read new posts.</p>
+    {% if overview.threads %}
+    <table>
+      <thead><tr><th>Thread</th><th>Status</th><th class="num">Pages</th><th>Added</th><th>Error</th></tr></thead>
+      {% for task in overview.threads %}
+      <tr>
+        <td><a href="{{ task.start_url }}" rel="noreferrer" target="_blank">{{ task.start_url|truncatechars:80 }}</a></td>
+        <td>{{ task.get_status_display }}</td>
+        <td class="num">{{ task.pages_processed }}</td>
+        <td>{{ task.created_at|date:"Y-m-d H:i" }}</td>
+        <td class="reason">{{ task.last_error|truncatechars:160 }}</td>
+      </tr>
+      {% endfor %}
+    </table>
+    {% endif %}
+  </div>
+
   <div class="module" id="pipeline-crawl">
     <table>
       <caption>1 · Forum crawl ({{ overview.crawl.pages_total }} pages)</caption>

@@ -159,12 +159,12 @@ export function useRouteList(
           loadMoreRetryable: false,
         })
       })
-      .catch((error: unknown) => {
+      .catch(() => {
         if (mountedRef.current && active && requestIdRef.current === requestId)
           setState({
             ...emptyState(),
             loading: false,
-            error: error instanceof Error ? error.message : copy.unavailable,
+            error: copy.unavailable,
           })
       })
     return () => {
@@ -269,14 +269,14 @@ export function useRouteList(
           loadMoreRetryable: false,
         })
       })
-      .catch((error: unknown) => {
+      .catch(() => {
         if (!mountedRef.current || requestIdRef.current !== requestId) return
         pagination.inFlight = false
         pagination.requested.delete(nextRequest.key)
         setState((current) => ({
           ...current,
           loadingMore: false,
-          loadMoreError: error instanceof Error ? error.message : copy.unavailable,
+          loadMoreError: copy.unavailable,
           loadMoreRetryable: true,
         }))
       })

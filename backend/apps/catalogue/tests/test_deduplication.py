@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 from time import perf_counter
@@ -14,6 +15,7 @@ from django.core.exceptions import ValidationError
 from django.core.files.base import ContentFile
 from django.core.files.storage import default_storage
 from django.test import override_settings
+from django.utils import timezone
 
 from apps.catalogue.deduplication import (
     SimilarityConfig,
@@ -44,6 +46,8 @@ from apps.catalogue.services import (
     record_route_version,
     register_source,
     restore_route,
+    retry_payload_deletions,
+    soft_delete_route,
 )
 from apps.ingestion.gpx import extract_gpx
 from apps.ingestion.tasks import process_payload_deletion_task
@@ -168,7 +172,6 @@ def _version(
         source=source,
         checksum=f"checksum-{route.pk}-{number}",
         normalized_geometry=geometry,
-        simplified_geometry=geometry,
         distance_m=distance_m,
         loop_status=LoopStatus.LOOP if loop else LoopStatus.POINT_TO_POINT,
         technical_status=status,
@@ -339,7 +342,6 @@ def test_deduplication_candidate_scan_benchmark() -> None:
     assert report.spatial_reduction_ratio == pytest.approx(0.49296, abs=0.00001)
     assert report.query_plan is not None
     assert "catalogue_routeversion_normalized_geometry_ceea5482_id" in plan
-    assert "catalogue_routeversion_simplified_geometry_5eb2863e_id" in plan
     length_plan = (
         RouteVersion.objects.filter(
             technical_status=ProcessingStatus.VALID, distance_m__gte=Decimal("366.88")
@@ -400,6 +402,33 @@ def test_one_source_cannot_have_two_active_canonical_merges() -> None:
     with pytest.raises(ValidationError, match="already merged"):
         merge_route_sources(other, duplicate, reason="Conflicting canonical decision.")
     assert RouteSourceMerge.objects.filter(source=source, active=True).count() == 1
+
+
+def test_sources_merged_earlier_follow_their_route_into_the_next_merge() -> None:
+    thread = ForumThread.objects.create(url="https://forum.example/chain", title="Chain")
+    routes, sources = [], []
+    for name in "abc":
+        post = ForumPost.objects.create(thread=thread, url=f"https://forum.example/chain#{name}")
+        route = Route.objects.create()
+        source, _ = register_source(
+            route=route, post=post, mapy_url=f"https://mapy.com/s/chain-{name}"
+        )
+        approve_version(record_route_version(source=source, checksum=f"chain-{name}")[0])
+        routes.append(route)
+        sources.append(source)
+    a, b, c = routes
+    merge_route_sources(b, a, reason="A repeats B.")
+    merge_route_sources(c, b, reason="B repeats C.")
+    assert set(c.provenance_sources) == set(sources)
+
+    keep_both_routes(b, c, reason="They differ after all.")
+    assert set(b.provenance_sources) == set(sources[:2])
+    assert list(c.provenance_sources) == sources[2:]
+
+    # A route merged into its own duplicate's place takes its own source back as its own.
+    merge_route_sources(c, b, reason="Same again.")
+    merge_route_sources(a, c, reason="A was the better one.")
+    assert set(a.provenance_sources) == set(sources)
 
 
 def test_keep_both_only_deactivates_aliases_for_selected_route_pair() -> None:
@@ -476,7 +505,7 @@ def test_payload_deletion_task_removes_file_and_finalizes_audit(
         )
         with patch("apps.ingestion.tasks.process_payload_deletion_task.delay") as dispatch:
             with django_capture_on_commit_callbacks(execute=True):
-                quarantine_suspected_duplicate(route, reason="Confirmed duplicate.")
+                soft_delete_route(route, reason="Rights-holder request.")
             dispatch.assert_called_once_with(PayloadDeletionRequest.objects.get(version=version).pk)
         request = PayloadDeletionRequest.objects.get(version=version)
         completed = process_payload_deletion_task.apply(args=[request.pk]).get()
@@ -486,5 +515,73 @@ def test_payload_deletion_task_removes_file_and_finalizes_audit(
         assert request.status == "completed"
         assert not default_storage.exists(storage_key)
         assert version.original_gpx_storage_key == ""
-        assert version.payload_removal_reason == "Payload removed during quarantine."
+        assert version.payload_removal_reason == "Payload removed during route removal."
         assert version.payload_removed_at is not None
+
+
+def test_quarantine_keeps_the_gpx_for_a_week(
+    tmp_path: Path, django_capture_on_commit_callbacks: Any
+) -> None:
+    route = Route.objects.create()
+    source = RouteSource.objects.create(route=route, mapy_url="https://mapy.com/s/payload")
+    with override_settings(MEDIA_ROOT=tmp_path):
+        storage_key = default_storage.save("gpx/payload.gpx", ContentFile(b"payload"))
+        version = RouteVersion.objects.create(
+            source=source,
+            version_number=1,
+            checksum="payload-checksum",
+            original_gpx_storage_key=storage_key,
+            technical_status=ProcessingStatus.VALID,
+        )
+        with patch("apps.ingestion.tasks.process_payload_deletion_task.delay") as dispatch:
+            with django_capture_on_commit_callbacks(execute=True):
+                quarantine_suspected_duplicate(route, reason="Confirmed duplicate.")
+            dispatch.assert_not_called()
+        assert retry_payload_deletions() == []
+
+        # A restore in time calls the deletion off for good.
+        restore_route(route)
+        assert not PayloadDeletionRequest.objects.exists()
+        version.refresh_from_db()
+        assert version.original_gpx_storage_key == storage_key
+
+        quarantine_suspected_duplicate(route, reason="Confirmed duplicate.")
+        PayloadDeletionRequest.objects.update(requested_at=timezone.now() - timedelta(days=8))
+        assert [request.status for request in retry_payload_deletions()] == ["completed"]
+        assert not default_storage.exists(storage_key)
+
+
+def test_removal_does_not_wait_for_the_quarantine_to_end() -> None:
+    route = Route.objects.create()
+    RouteVersion.objects.create(
+        source=RouteSource.objects.create(route=route, mapy_url="https://mapy.com/s/payload"),
+        version_number=1,
+        checksum="payload-checksum",
+        original_gpx_storage_key="gpx/already-gone.gpx",
+        technical_status=ProcessingStatus.VALID,
+    )
+    quarantine_suspected_duplicate(route, reason="Confirmed duplicate.")
+    assert retry_payload_deletions() == []
+    soft_delete_route(route, reason="Rights-holder request.")
+    assert [request.status for request in retry_payload_deletions()] == ["completed"]
+
+
+def test_restore_calls_off_a_deletion_that_failed(tmp_path: Path) -> None:
+    route = Route.objects.create()
+    source = RouteSource.objects.create(route=route, mapy_url="https://mapy.com/s/payload")
+    with override_settings(MEDIA_ROOT=tmp_path):
+        storage_key = default_storage.save("gpx/payload.gpx", ContentFile(b"payload"))
+        RouteVersion.objects.create(
+            source=source,
+            version_number=1,
+            checksum="payload-checksum",
+            original_gpx_storage_key=storage_key,
+            technical_status=ProcessingStatus.VALID,
+        )
+        quarantine_suspected_duplicate(route, reason="Confirmed duplicate.")
+        PayloadDeletionRequest.objects.update(requested_at=timezone.now() - timedelta(days=8))
+        with patch.object(default_storage, "delete", side_effect=OSError("disk")):
+            assert [request.status for request in retry_payload_deletions()] == ["failed"]
+        restore_route(route)
+        assert retry_payload_deletions() == []
+        assert default_storage.exists(storage_key)

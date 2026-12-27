@@ -11,9 +11,13 @@ from django.utils.html import format_html
 
 from apps.accounts.admin import owner_admin_site
 from apps.catalogue.admin import OwnerModelAdmin
+from apps.catalogue.models import RouteLifecycle
 
 from .models import Report, ReportAudit
 from .services import decide_report, mark_report_in_review
+
+# What these ask for is that the route goes away, which a decision alone does not do.
+REMOVAL_REASONS = {Report.Reason.AUTHOR_REMOVAL, Report.Reason.RIGHTS_HOLDER}
 
 
 @admin.register(Report, site=owner_admin_site)
@@ -71,6 +75,22 @@ class ReportAdmin(OwnerModelAdmin):
                 self.message_user(request, str(exc), messages.ERROR)
             else:
                 self.message_user(request, "Report workflow recorded.", messages.SUCCESS)
+                if (
+                    report.status == Report.Status.ACCEPTED
+                    and report.reason in REMOVAL_REASONS
+                    and report.route.lifecycle == RouteLifecycle.PUBLISHED
+                ):
+                    self.message_user(
+                        request,
+                        "The route is still public. Confirm its removal below.",
+                        messages.WARNING,
+                    )
+                    return HttpResponseRedirect(
+                        reverse(
+                            "owner_admin:catalogue_route_lifecycle_action",
+                            args=[report.route_id, "soft-remove"],
+                        )
+                    )
                 return HttpResponseRedirect(
                     reverse("owner_admin:reports_report_change", args=[report.pk])
                 )

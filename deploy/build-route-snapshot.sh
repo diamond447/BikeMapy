@@ -6,7 +6,7 @@ compose="$(dirname "$0")/compose.sh"
 running() {
   [ -n "$("$compose" ps --status running --quiet backend)" ]
 }
-# A backup or restore stops the backend for a while; the next run catches up.
+# A restore stops the backend for a while; the next run catches up.
 if ! running; then
   echo "backend is not running; skipped"
   exit 0
@@ -16,7 +16,7 @@ if "$compose" exec -T backend python backend/manage.py build_route_snapshot; the
 else
   status=$?
 fi
-# Stopped while building (a backup started): not a failure, the next run builds.
+# Stopped while building (a restore started): not a failure, the next run builds.
 if ! running; then
   echo "backend stopped during the build; skipped"
   exit 0

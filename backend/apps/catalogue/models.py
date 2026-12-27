@@ -322,6 +322,7 @@ class RouteVersion(models.Model):
     payload_removed_at = models.DateTimeField(blank=True, null=True)
     payload_removal_reason = models.TextField(blank=True)
     normalized_geometry = RouteGeometryField(srid=4326, spatial_index=True, blank=True, null=True)
+    # Unused: imports stored the full line here a second time. The next release drops it.
     simplified_geometry = RouteGeometryField(srid=4326, spatial_index=True, blank=True, null=True)
     distance_m = models.DecimalField(max_digits=12, decimal_places=2, blank=True, null=True)
     ascent_m = models.DecimalField(max_digits=10, decimal_places=2, blank=True, null=True)

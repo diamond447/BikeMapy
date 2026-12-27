@@ -76,6 +76,8 @@ flowchart LR
     sources -->|resolve and export| gpx[GPX import]
     gpx --> db[(PostgreSQL<br/>PostGIS)]
     db --> api[Django REST API]
+    db --> rust[api-rs<br/>public reads in Rust]
+    rust --> web
     api -->|OpenAPI client| web[React + MapLibre<br/>bikemapy.cz]
     tiles[OSM and Waymarked<br/>Trails tiles] --> web
 ```
@@ -83,6 +85,8 @@ flowchart LR
 - **Backend**: Django 6.1, Django REST Framework and GeoDjango on PostgreSQL with
   PostGIS. Celery and Redis run the crawler and imports; in lean mode the tasks
   run inside requests and from timers.
+- **Public reads**: [api-rs](api-rs/README.md), a second implementation of the public
+  read endpoints in Rust (axum, sqlx). Nginx falls back to Django when it cannot answer.
 - **API**: versioned, with paginated search, bounded viewport queries, route
   geometry, an OpenAPI schema and a generated TypeScript client.
 - **Frontend**: React 19, TypeScript, Vite and MapLibre GL JS on Cloudflare Pages.

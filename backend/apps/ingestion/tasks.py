@@ -10,12 +10,11 @@ from django.conf import settings
 from apps.catalogue.services import process_payload_deletion, retry_payload_deletions
 
 from .cache import cleanup_expired_crawl_response_bodies
-from .crawler import run_crawl
+from .crawler import import_requested_threads, run_crawl
 from .dispatch import reconcile_extraction_queue
 from .gpx import (
     GpxExtractionTaskFailure,
-    cleanup_orphan_payload,
-    reconcile_orphan_payloads,
+    delete_unreferenced_payloads,
 )
 from .gpx import extract_gpx as run_gpx_extraction
 from .models import CrawlTask, ExtractionStatus
@@ -56,11 +55,19 @@ def incremental_bikeforum_crawl() -> dict[str, Any]:
         dict[str, Any],
         crawl_bikeforum(
             start_url=settings.BIKEFORUM_INCREMENTAL_URL,
-            max_pages=10,
+            # More than the forum's daily active threads (about twenty), so a backlog shrinks.
+            max_pages=30,
             kind=CrawlTask.Kind.INCREMENTAL,
             stream="incremental",
         ),
     )
+
+
+@shared_task(name="bikemapy.ingestion.import_requested_threads")  # type: ignore[untyped-decorator]
+def import_requested_threads_task() -> dict[str, int]:
+    """Import the forum threads the owner added in the administration."""
+
+    return import_requested_threads()
 
 
 @shared_task(name="bikemapy.ingestion.cleanup_crawl_response_cache")  # type: ignore[untyped-decorator]
@@ -120,18 +127,11 @@ def extract_gpx_route(source_id: int, attempt_id: int | None = None) -> dict[str
     return result
 
 
-@shared_task(name="bikemapy.ingestion.cleanup_orphan_gpx")  # type: ignore[untyped-decorator]
-def cleanup_orphan_gpx(orphan_id: int) -> dict[str, Any]:
-    """Retry a durable payload cleanup item after storage outages."""
+@shared_task(name="bikemapy.ingestion.delete_unreferenced_gpx")  # type: ignore[untyped-decorator]
+def delete_unreferenced_gpx() -> dict[str, int]:
+    """Delete the GPX files that failed imports left behind."""
 
-    return cleanup_orphan_payload(orphan_id)
-
-
-@shared_task(name="bikemapy.ingestion.reconcile_orphan_gpx")  # type: ignore[untyped-decorator]
-def reconcile_orphan_gpx(limit: int = 100) -> dict[str, Any]:
-    """Process a bounded batch of pending and failed orphan cleanups."""
-
-    return reconcile_orphan_payloads(limit=max(1, limit))
+    return delete_unreferenced_payloads()
 
 
 @shared_task(name="bikemapy.ingestion.process_payload_deletion")  # type: ignore[untyped-decorator]

@@ -79,10 +79,6 @@ def public_route() -> Route:
             "type": "LineString",
             "coordinates": [[16.6, 49.2], [16.7, 49.25]],
         },
-        simplified_geometry={
-            "type": "LineString",
-            "coordinates": [[16.6, 49.2], [16.7, 49.25]],
-        },
         distance_m=Decimal("12000.00"),
         ascent_m=Decimal("250.00"),
         elevation_profile=[
@@ -489,10 +485,6 @@ def test_filtered_viewport_cache_invalidates_bulk_merged_source_update(
             "type": "LineString",
             "coordinates": [[16.6, 49.2], [16.7, 49.25]],
         },
-        simplified_geometry={
-            "type": "LineString",
-            "coordinates": [[16.6, 49.2], [16.7, 49.25]],
-        },
         technical_status=ProcessingStatus.VALID,
     )
     approve_version(version)
@@ -540,7 +532,6 @@ def _create_dense_viewport_catalogue(public_route: Route, count: int) -> list[Ro
                 version_number=1,
                 checksum=f"dense-{source.pk}",
                 normalized_geometry=geometry,
-                simplified_geometry=geometry,
                 distance_m=Decimal("12000.00"),
                 technical_status=ProcessingStatus.VALID,
             )
@@ -588,6 +579,18 @@ def test_filtered_viewport_http_query_count_stays_bounded_for_dense_catalogue(
     assert route_sql
     assert any("EXISTS" in sql and "LIMIT" in sql for sql in route_sql)
     assert all("IN (SELECT DISTINCT" not in sql for sql in route_sql)
+
+
+@pytest.mark.parametrize("path", ["", "threads/", "viewport/"])
+def test_searches_longer_than_a_title_are_refused(path: str) -> None:
+    query = "west=14&south=49&east=15&north=50&zoom=10&search="
+    accepted = Client().get(f"/api/v1/routes/{path}?{query}" + "ž" * 200)
+    refused = Client().get(f"/api/v1/routes/{path}?{query}" + "ž" * 201)
+    assert accepted.status_code == 200
+    assert (refused.status_code, refused.json()) == (
+        400,
+        {"detail": "search must have at most 200 characters"},
+    )
 
 
 @pytest.mark.benchmark

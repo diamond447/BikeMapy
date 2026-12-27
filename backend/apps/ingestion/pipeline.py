@@ -15,7 +15,7 @@ from django.utils import timezone
 from apps.analytics.models import AnalyticsCounter, RouteEventCounter
 from apps.catalogue.models import ProcessingStatus, Route, RouteLifecycle, RouteSource
 
-from .models import CrawlCheckpoint, CrawlPageStatus, CrawlPageWork, ExtractionAttempt
+from .models import CrawlCheckpoint, CrawlPageStatus, CrawlPageWork, CrawlTask, ExtractionAttempt
 
 # Link kinds, in the order they are checked; the first match wins.
 LINK_KINDS: list[tuple[str, str, re.Pattern[str]]] = [
@@ -162,6 +162,7 @@ def overview() -> dict[str, Any]:
 
     return {
         "generated_at": now,
+        "threads": CrawlTask.objects.filter(kind=CrawlTask.Kind.THREAD).order_by("-pk")[:10],
         "crawl": {
             "pages": [
                 (status, label, crawl_pages.get(status, 0))

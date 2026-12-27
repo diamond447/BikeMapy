@@ -11,6 +11,7 @@ from django.test import Client, override_settings
 
 from apps.accounts.authorization import is_owner, numeric_github_id
 from apps.catalogue.models import ModerationDecision, Route, SimilarityRelationship
+from apps.reports.models import Report
 
 pytestmark = pytest.mark.django_db
 
@@ -183,3 +184,41 @@ def test_owner_can_list_routes_with_their_workflow_links() -> None:
     assert f'/admin/catalogue/route/{published.pk}/metadata/">Metadata</a> | <a' in page
     assert ">Remove</a>" in page
     assert ">Restore</a>" in page
+
+
+def test_owner_can_open_the_detail_and_history_of_a_route() -> None:
+    user = _user(github_id="12345")
+    route = Route.objects.create(slug="detail", display_title="Detail", lifecycle="published")
+    with override_settings(GITHUB_OWNER_IDS=frozenset({"12345"})):
+        client = Client()
+        client.force_login(user)
+        _mark_github_session(client)
+        base = f"/admin/catalogue/route/{route.pk}"
+        detail = client.get(f"{base}/change/").content.decode()
+        assert "field-lifecycle" in detail
+        assert "Confirm change" not in detail
+        assert "Confirm history" not in client.get(f"{base}/history/").content.decode()
+        assert "Confirm soft-remove" in client.get(f"{base}/soft-remove/").content.decode()
+
+
+def test_accepting_a_removal_request_leads_to_removing_the_route() -> None:
+    user = _user(github_id="12345")
+    route = Route.objects.create(slug="removal", display_title="Removal", lifecycle="published")
+    report = Report.objects.create(
+        route=route,
+        reason=Report.Reason.AUTHOR_REMOVAL,
+        message="Please remove my route.",
+        contact_email="author@example.test",
+        duplicate_fingerprint="a" * 64,
+    )
+    with override_settings(GITHUB_OWNER_IDS=frozenset({"12345"})):
+        client = Client()
+        client.force_login(user)
+        _mark_github_session(client)
+        url = f"/admin/reports/report/{report.pk}/review/"
+        form = client.get(url).content.decode()
+        assert "author@example.test" in form
+        assert f"/admin/catalogue/route/{route.pk}/change/" in form
+        response = client.post(url, {"decision": "accept", "reason": "The author asked."})
+        assert response.headers["Location"] == f"/admin/catalogue/route/{route.pk}/soft-remove/"
+        assert "still public" in client.get(response.headers["Location"]).content.decode()

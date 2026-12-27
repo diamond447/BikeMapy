@@ -25,15 +25,17 @@ jobs:
       - id: areas
         # A pull request that changes neither the backend, the deployment nor
         # the workflows skips this job; the skipped check reports success.
+        # When this job fails, the others run: skipped, they would pass as well.
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: python3 scripts/ci_changed_areas.py --base "$BASE_SHA" --head "$HEAD_SHA"
 
   launch-rehearsal:
+    # A required check; the ruleset of main knows it by this name.
     name: Deployment rollback and crawler resume
     needs: changes
-    if: needs.changes.outputs.backend == 'true'
+    if: ${{ !cancelled() && needs.changes.outputs.backend != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -45,7 +47,7 @@ jobs:
         with:
           python-version: "3.13"
       - name: Run disposable launch rehearsals
-        run: python scripts/rehearse_launch.py --mode all --previous-ref HEAD^ --evidence-dir launch-evidence
+        run: python scripts/rehearse_launch.py --previous-ref HEAD^ --evidence-dir launch-evidence
       - name: Upload disposable rehearsal evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

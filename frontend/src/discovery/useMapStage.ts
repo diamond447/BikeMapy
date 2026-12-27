@@ -16,6 +16,7 @@ import {
   type RouteSnapshot,
 } from './routeSnapshot'
 import { geometryBounds, pointAlong, routeEnds } from './geometry'
+import { boundsAround } from './viewportGrid'
 import type { Geometry, ViewState, SpatialRoute, ViewportResponse } from './types'
 import type { Copy } from '../i18n/types'
 
@@ -28,8 +29,20 @@ const SELECTED_SOURCE = 'selected-route'
 const ENDS_SOURCE = 'selected-route-ends'
 const CURSOR_SOURCE = 'profile-cursor'
 const SELECTED_RED = '#d34d32'
+const isBaseMap = (sourceId: string | undefined) =>
+  ![
+    MAP_PROVIDER.overlaySource,
+    ROUTE_SOURCE,
+    HEAT_SOURCE,
+    SELECTED_SOURCE,
+    ENDS_SOURCE,
+    CURSOR_SOURCE,
+    SNAPSHOT_SOURCE,
+  ].includes(sourceId)
 // The snapshot's lines look like the viewport API's and sit at the same depth.
 const SNAPSHOT_LAYERS = ['snapshot-routes-halo', 'snapshot-routes', 'snapshot-hovered'] as const
+// Failed base map tiles in a row before the map says so; a phone's view needs about a dozen.
+const BASE_TILE_FAILURES = 4
 const ROUTE_LAYERS = ['browse-routes', 'snapshot-routes']
 
 type MapLibreModule = typeof import('maplibre-gl')
@@ -165,6 +178,24 @@ type GeoJSONGeometry = NonNullable<GeoJSONFeature['geometry']>
 const asGeoJSONGeometry = (geometry: Geometry): GeoJSONGeometry =>
   geometry as unknown as GeoJSONGeometry
 
+/** Fit the route above the sheet; a sheet pulled up high leaves the route behind it. */
+const routePadding = (mobileSheetHeight: number) =>
+  window.innerWidth <= 700
+    ? {
+        top: 80,
+        right: 24,
+        bottom: Math.min(mobileSheetHeight, window.innerHeight * 0.5) + 24,
+        left: 24,
+      }
+    : { top: 120, right: 90, bottom: 100, left: 90 }
+
+/** How many routes the snapshot draws in the view. */
+function snapshotRoutesInView(map: MapLibreMap) {
+  if (!map.getLayer('snapshot-routes')) return 0
+  const features = map.queryRenderedFeatures({ layers: ['snapshot-routes'] })
+  return new Set(features.map((feature) => feature.id)).size
+}
+
 type MapStageOptions = {
   mapNode: RefObject<HTMLDivElement | null>
   view: ViewState
@@ -185,7 +216,15 @@ type MapStageOptions = {
   mapRetry: number
   /** Share (0–1) of the selected route under the elevation profile pointer. */
   profileCursor: number | null
-  copy: Pick<Copy, 'mapStartError' | 'mapTilesError'>
+  copy: Pick<
+    Copy,
+    | 'mapStartError'
+    | 'mapTilesError'
+    | 'findMyLocation'
+    | 'locationUnavailable'
+    | 'zoomIn'
+    | 'zoomOut'
+  >
   onViewChange: (view: ViewState) => void
   onRouteClick: (ids: string[]) => void
   onHover: (id: string | null) => void
@@ -214,6 +253,7 @@ export function useMapStage({
 }: MapStageOptions) {
   const [mapReady, setMapReady] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [locationFailed, setLocationFailed] = useState(false)
   const mapRef = useRef<MapLibreMap | null>(null)
   const mapLibreRef = useRef<MapLibreModule | null>(null)
   const cameraSyncRef = useRef(false)
@@ -221,7 +261,10 @@ export function useMapStage({
   const viewRef = useRef(view)
   const snapshotRef = useRef(snapshot)
   const onSnapshotErrorRef = useRef(onSnapshotError)
-  const [snapshotShown, setSnapshotShown] = useState(false)
+  // The snapshot whose layers are on the map: after a refresh this is the older one until
+  // the new layers are added, and nothing may touch layers in between.
+  const [snapshotOnMap, setSnapshotOnMap] = useState<RouteSnapshot | null>(null)
+  const snapshotShown = snapshot !== null && snapshotOnMap === snapshot
   const [snapshotRouteCount, setSnapshotRouteCount] = useState(0)
   // The snapshot's lines in view have loaded since its layers were last shown.
   const [snapshotDrawn, setSnapshotDrawn] = useState(false)
@@ -231,6 +274,25 @@ export function useMapStage({
     snapshotRef.current = snapshot
     onSnapshotErrorRef.current = onSnapshotError
   }, [copy, onSnapshotError, snapshot, view])
+
+  // MapLibre takes the labels only once; the visitor may switch the language later.
+  useEffect(() => {
+    const label = (name: string, text: string) => {
+      const button = mapNode.current?.querySelector<HTMLButtonElement>(`.maplibregl-ctrl-${name}`)
+      button?.setAttribute('aria-label', text)
+      button?.setAttribute('title', text)
+      return button
+    }
+    label('zoom-in', copy.zoomIn)
+    label('zoom-out', copy.zoomOut)
+    if (label('geolocate', copy.findMyLocation)?.disabled)
+      label('geolocate', copy.locationUnavailable)
+  }, [copy, locationFailed, mapNode, mapReady])
+
+  // A shared link opens on its route; only a later pick flies there.
+  const openedOnRouteRef = useRef(selectedId !== null)
+  const framedRef = useRef<SpatialRoute | null>(null)
+  const movedByHandRef = useRef(false)
 
   const jumpTo = useCallback((nextView: ViewState) => {
     const map = mapRef.current
@@ -255,9 +317,15 @@ export function useMapStage({
     let map: MapLibreMap | null = null
     let mapResizeObserver: ResizeObserver | undefined
     let disposed = false
+    // The list asks for the routes in view: it can do so while the map library still loads.
+    // A shared link shows another area once its route is known.
+    if (!viewRef.current.bounds && !openedOnRouteRef.current && mapElement.clientWidth)
+      onViewChange({
+        ...viewRef.current,
+        bounds: boundsAround(viewRef.current, mapElement.clientWidth, mapElement.clientHeight),
+      })
     loadMapLibre()
-      .then(async (maplibregl) => {
-        if (disposed || !mapNode.current) return
+      .then((maplibregl) => {
         if (disposed || !mapNode.current) return
         setMapLibreWorker(maplibregl.setWorkerUrl)
         mapLibreRef.current = maplibregl
@@ -269,6 +337,12 @@ export function useMapStage({
             center: [view.longitude, view.latitude],
             zoom: view.zoom,
             attributionControl: false,
+            locale: {
+              'GeolocateControl.FindMyLocation': copyRef.current.findMyLocation,
+              'GeolocateControl.LocationNotAvailable': copyRef.current.locationUnavailable,
+              'NavigationControl.ZoomIn': copyRef.current.zoomIn,
+              'NavigationControl.ZoomOut': copyRef.current.zoomOut,
+            },
             keyboard: true,
           })
         } catch {
@@ -289,7 +363,20 @@ export function useMapStage({
           new maplibregl.NavigationControl({ showCompass: false }),
           'bottom-right',
         )
-        mapInstance.on('load', () => {
+        // The list follows the map, so this shows the routes around the visitor.
+        // A position a few minutes old is good enough for that, and some phones need time.
+        const geolocate = new maplibregl.GeolocateControl({
+          fitBoundsOptions: { maxZoom: 11 },
+          positionOptions: { maximumAge: 300_000, timeout: 15_000 },
+        })
+        geolocate.on('error', () => setLocationFailed(true))
+        mapInstance.on('movestart', (event) => {
+          setLocationFailed(false)
+          if (event?.originalEvent) movedByHandRef.current = true
+        })
+        mapInstance.addControl(geolocate, 'bottom-right')
+        // Not `load`, which waits for every tile in view: the routes do not need them.
+        mapInstance.on('style.load', () => {
           mapInstance.addSource(HEAT_SOURCE, {
             type: 'geojson',
             data: { type: 'FeatureCollection', features: [] },
@@ -425,11 +512,24 @@ export function useMapStage({
           setMapReady(true)
           onReady(true)
         })
+        // Single tiles fail all the time on a phone; only a base map that stays empty is worth
+        // a message over the map, and it goes away with the next tile that loads.
+        let failedTiles = 0
+        mapInstance.on('data', (event) => {
+          const { sourceId, tile } = event as { sourceId?: string; tile?: unknown }
+          if (!tile || !failedTiles || !isBaseMap(sourceId)) return
+          failedTiles = 0
+          setError(null)
+        })
         mapInstance.on('error', (event) => {
+          const { sourceId } = event as { sourceId?: string }
           // A failing snapshot hands the routes back to the viewport API.
-          if ((event as { sourceId?: string }).sourceId === SNAPSHOT_SOURCE) {
+          if (sourceId === SNAPSHOT_SOURCE) {
             onSnapshotErrorRef.current()
             return
+          }
+          if (sourceId) {
+            if (!isBaseMap(sourceId) || ++failedTiles < BASE_TILE_FAILURES) return
           }
           if (event.error) setError(copyRef.current.mapTilesError)
         })
@@ -588,11 +688,7 @@ export function useMapStage({
     const mapElement = mapNode.current
     if (!map || !mapReady || !snapshot || !maplibregl) return
     let cancelled = false
-    const countRoutes = () => {
-      if (!map.getLayer('snapshot-routes')) return
-      const features = map.queryRenderedFeatures({ layers: ['snapshot-routes'] })
-      setSnapshotRouteCount(new Set(features.map((feature) => feature.id)).size)
-    }
+    const countRoutes = () => setSnapshotRouteCount(snapshotRoutesInView(map))
     registerSnapshotProtocol(maplibregl)
       .then(() => {
         if (cancelled) return
@@ -616,14 +712,14 @@ export function useMapStage({
         )
         map.on('idle', countRoutes)
         mapElement?.setAttribute('data-map-snapshot', snapshot.version)
-        setSnapshotShown(true)
+        setSnapshotOnMap(snapshot)
       })
       .catch(() => {
         if (!cancelled) onSnapshotErrorRef.current()
       })
     return () => {
       cancelled = true
-      setSnapshotShown(false)
+      setSnapshotOnMap(null)
       mapElement?.removeAttribute('data-map-snapshot')
       // The map itself may be gone already (a retry or unmount removes it).
       if (mapRef.current !== map) return
@@ -647,10 +743,16 @@ export function useMapStage({
         map.setLayoutProperty(layer, 'visibility', snapshotVisible ? 'visible' : 'none')
     setSnapshotDrawn(false)
     if (!snapshotVisible) return
-    const drawn = () => setSnapshotDrawn(true)
-    map.once('idle', drawn)
+    // Not `idle`, which waits for the base map's tiles as well.
+    const drawn = () => {
+      if (!map.getSource(SNAPSHOT_SOURCE) || !map.isSourceLoaded(SNAPSHOT_SOURCE)) return
+      map.off('render', drawn)
+      setSnapshotDrawn(true)
+      setSnapshotRouteCount(snapshotRoutesInView(map))
+    }
+    map.on('render', drawn)
     return () => {
-      map.off('idle', drawn)
+      map.off('render', drawn)
     }
   }, [snapshotShown, snapshotVisible])
   useEffect(() => {
@@ -694,21 +796,18 @@ export function useMapStage({
           }))
         : [],
     })
-    if (selected?.geometry) {
+    if (framedRef.current !== selected) {
+      framedRef.current = selected
+      movedByHandRef.current = false
+    }
+    // A new sheet height frames the route again, unless the visitor looks at a part of it.
+    if (selected?.geometry && !movedByHandRef.current) {
       const bounds = geometryBounds(selected.geometry)
       if (bounds) {
-        const mobile = window.innerWidth <= 700
-        const reducedMotion =
-          window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false
-        // Fit the route above the sheet; a sheet pulled up high leaves the route behind it.
-        const padding = mobile
-          ? {
-              top: 80,
-              right: 24,
-              bottom: Math.min(mobileSheetHeight, window.innerHeight * 0.5) + 24,
-              left: 24,
-            }
-          : { top: 120, right: 90, bottom: 100, left: 90 }
+        const instant =
+          openedOnRouteRef.current ||
+          (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false)
+        openedOnRouteRef.current = false
         const fitCenter = () => {
           if (typeof map.project !== 'function' || typeof map.getContainer !== 'function') return
           const point = map.project([
@@ -727,11 +826,11 @@ export function useMapStage({
           )
         }
         map.fitBounds(bounds, {
-          padding,
+          padding: routePadding(mobileSheetHeight),
           maxZoom: 13,
-          duration: reducedMotion ? 0 : 600,
+          duration: instant ? 0 : 600,
         })
-        if (reducedMotion) fitCenter()
+        if (instant) fitCenter()
         else map.once('moveend', fitCenter)
       }
     }
@@ -784,6 +883,7 @@ export function useMapStage({
   return {
     mapRef,
     mapError: error,
+    locationFailed,
     jumpTo,
     fitArea,
     /** Routes the snapshot draws in the view, counted when the map settles. */

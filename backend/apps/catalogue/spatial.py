@@ -157,8 +157,7 @@ def generate_browse_geometries(
 ) -> list[RouteBrowseGeometry]:
     """Rebuild a version's browse lines; without ``zooms``, drop unconfigured ones."""
 
-    source = version.normalized_geometry or version.simplified_geometry
-    points = _coordinates(source)
+    points = _coordinates(version.normalized_geometry)
     if len(points) < 2:
         return []
     if zooms is None:
@@ -282,13 +281,6 @@ def _crossing_tiles(points: list[tuple[float, float]], zoom: int) -> set[tuple[i
     return output
 
 
-def _public_geometry(route: Route) -> Any:
-    if not route.current_approved_version_id:
-        return None
-    version = route.current_approved_version
-    return version.normalized_geometry or version.simplified_geometry if version else None
-
-
 def _full_geometry(route: Route) -> Any:
     version = route.current_approved_version
     return version.normalized_geometry if version else None
@@ -310,7 +302,7 @@ def refresh_route_heatmap(
     old_cells = set(
         RouteHeatmapMembership.objects.filter(route=route).values_list("cell_id", flat=True)
     )
-    geometry = _public_geometry(route) if route.lifecycle == RouteLifecycle.PUBLISHED else None
+    geometry = _full_geometry(route) if route.lifecycle == RouteLifecycle.PUBLISHED else None
     new_tiles_by_zoom: dict[int, set[tuple[int, int]]] = {}
     if geometry is not None:
         points = _coordinates(geometry)
@@ -802,20 +794,11 @@ def _query_routes(
     else:
         for browse_geometry in browse_rows:
             browse_by_version.setdefault(browse_geometry.version_id, browse_geometry.geometry)
-    missing_version_ids = set(version_ids) - set(browse_by_version)
-    fallback_geometry_by_version: dict[Any, Any] = {}
-    if missing_version_ids:
-        fallback_geometry_by_version = {
-            # Never the full normalized geometry in a viewport.
-            version.pk: version.simplified_geometry
-            for version in RouteVersion.objects.filter(pk__in=missing_version_ids)
-        }
     rows: list[dict[str, Any]] = []
     check_bounds = not _use_postgis()
     for route in candidate_routes:
         version_id = route["current_approved_version_id"]
         geometry = browse_by_version.get(version_id)
-        geometry = geometry or fallback_geometry_by_version.get(version_id)
         if geometry is None:
             continue
         if check_bounds:

@@ -1,5 +1,6 @@
 import { DEFAULT_VIEW } from '../mapProvider'
-import type { DiscoveryState, Filters, ViewState } from './types'
+import { routeIdFromPath } from '../routePages'
+import type { DiscoveryState, Filters, OpenThread, ViewState } from './types'
 
 export const DEFAULT_FILTERS: Filters = {
   search: '',
@@ -30,6 +31,13 @@ export function normalizeFilters(filters: Filters): Filters {
   return categoriesEnabled() ? filters : { ...filters, category: '' }
 }
 
+/** The open thread: its id is in the URL, its title only in this visitor's history entry. */
+function parseThread(id: string | null): OpenThread | null {
+  if (!id || !/^\d{1,9}$/.test(id)) return null
+  const known = (window.history.state as Partial<DiscoveryState> | null)?.thread
+  return known?.id === Number(id) ? known : { id: Number(id), title: '', url: '' }
+}
+
 export function parseState(): DiscoveryState {
   let saved: Partial<DiscoveryState> = {}
   try {
@@ -38,7 +46,8 @@ export function parseState(): DiscoveryState {
     /* malformed preference */
   }
   const params = new URLSearchParams(window.location.search)
-  const hasExplicitUrlState = params.toString().length > 0
+  const pageRouteId = routeIdFromPath(window.location.pathname)
+  const hasExplicitUrlState = params.toString().length > 0 || pageRouteId !== null
   const number = (key: string, fallback: number) => {
     const raw = params.get(key)
     if (raw === null || raw.trim() === '') return fallback
@@ -74,7 +83,9 @@ export function parseState(): DiscoveryState {
           if (raw !== null) return raw === '0' && INITIAL_FILTERS[key] ? '' : raw
           return hasExplicitUrlState
             ? INITIAL_FILTERS[key]
-            : (saved.filters?.[key] ?? INITIAL_FILTERS[key])
+            : // Last week's text search would greet the visitor with an empty list.
+              ((key === 'search' || key === 'author' ? null : saved.filters?.[key]) ??
+                INITIAL_FILTERS[key])
         })(),
       }),
       { ...DEFAULT_FILTERS },
@@ -86,12 +97,16 @@ export function parseState(): DiscoveryState {
       bounds,
     },
     // A route opens only from a link: coming back to the site starts at the map.
-    routeId: params.get('route'),
+    routeId: params.get('route') ?? pageRouteId,
+    thread: parseThread(params.get('thread')),
     viewportOnly:
       params.get('inview') === '1' ||
       (params.get('inview') !== '0' && (hasExplicitUrlState || saved.viewportOnly !== false)),
   }
 }
+
+/** Set for a route or a thread opened from a list on this page: closing it goes back there. */
+export const stepsToResults = () => (window.history.state as { steps?: number } | null)?.steps ?? 0
 
 export function writeUrl(
   filters: Filters,
@@ -100,6 +115,9 @@ export function writeUrl(
   mode: 'push' | 'replace',
   viewportOnly = true,
   routeSlug?: string | null,
+  thread: OpenThread | null = null,
+  /** How many entries back the list is that this one was opened from; 0 for none. */
+  steps = 0,
 ) {
   const params = new URLSearchParams()
   const aliases: Record<keyof Filters, string> = {
@@ -125,13 +143,16 @@ export function writeUrl(
     params.set('e', view.bounds[2].toFixed(4))
     params.set('n', view.bounds[3].toFixed(4))
   }
+  if (thread) params.set('thread', String(thread.id))
   if (routeId) params.set('route', routeId)
   if (routeId && routeSlug) params.set('slug', routeSlug)
   if (!viewportOnly) params.set('inview', '0')
   const query = params.toString()
-  const url = `${window.location.pathname}${query ? `?${query}` : ''}`
+  // A route's own page turns into the app's address, which can also close the route.
+  const path = routeIdFromPath(window.location.pathname) ? '/' : window.location.pathname
+  const url = `${path}${query ? `?${query}` : ''}`
   window.history[mode === 'push' ? 'pushState' : 'replaceState'](
-    { filters, view, routeId },
+    { filters, view, routeId, thread, steps: mode === 'push' ? steps : stepsToResults() },
     '',
     url,
   )

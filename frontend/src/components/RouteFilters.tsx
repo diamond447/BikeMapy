@@ -194,7 +194,8 @@ export function RouteFilters({
               aria-label={label}
               inputMode="numeric"
               value={filters[key]}
-              onChange={(event) => onUpdateFilter(key, event.target.value)}
+              // "600 m" would be an error to the API.
+              onChange={(event) => onUpdateFilter(key, event.target.value.replace(/\D/g, ''))}
             />
           </label>
         ))}

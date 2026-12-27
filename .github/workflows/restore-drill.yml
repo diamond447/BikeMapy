@@ -27,6 +27,7 @@ jobs:
       - id: areas
         # A pull request that changes neither the backend, the deployment nor
         # the workflows skips this job; the skipped check reports success.
+        # When this job fails, the others run: skipped, they would pass as well.
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -35,7 +36,7 @@ jobs:
   restore-drill:
     name: Restore a disposable PostGIS snapshot
     needs: changes
-    if: needs.changes.outputs.backend == 'true'
+    if: ${{ !cancelled() && needs.changes.outputs.backend != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -278,7 +278,7 @@ def compare_geometries(
     if len(points_a) < 2 or len(points_b) < 2:
         raise ValidationError("Both route geometries require at least two coordinates.")
     loop = loop_a and loop_b
-    length_a, length_b = _length(points_a, closed=loop_a), _length(points_b, closed=loop_b)
+    length_a, length_b = _length(points_a, closed=loop), _length(points_b, closed=loop)
     sample_a = _resample(points_a, policy.sample_points, closed=loop)
     sample_b = _resample(points_b, policy.sample_points, closed=loop)
     mean, maximum, offset, reversed_direction = _best_alignment(sample_a, sample_b, loop=loop)
@@ -337,8 +337,8 @@ def compare_versions(
     """Compare the normalized geometries of two immutable versions."""
 
     return compare_geometries(
-        version_a.normalized_geometry or version_a.simplified_geometry,
-        version_b.normalized_geometry or version_b.simplified_geometry,
+        version_a.normalized_geometry,
+        version_b.normalized_geometry,
         loop_a=version_a.loop_status == LoopStatus.LOOP,
         loop_b=version_b.loop_status == LoopStatus.LOOP,
         config=config,
@@ -406,7 +406,7 @@ def _candidate_spatial_filter(
 
     if connection.vendor != "postgresql":
         return queryset
-    points = _clean(_coordinates(version.normalized_geometry or version.simplified_geometry))
+    points = _clean(_coordinates(version.normalized_geometry))
     if len(points) < 2:
         return queryset
     radius_m = max(
@@ -425,9 +425,7 @@ def _candidate_spatial_filter(
     from django.contrib.gis.geos import Polygon
 
     envelope = Polygon.from_bbox((west, south, east, north))
-    return queryset.filter(
-        Q(normalized_geometry__intersects=envelope) | Q(simplified_geometry__intersects=envelope)
-    )
+    return queryset.filter(normalized_geometry__intersects=envelope)
 
 
 def _candidate_length_filter(queryset: Any, version: RouteVersion, policy: SimilarityConfig) -> Any:
@@ -457,6 +455,14 @@ def _reduction_ratio(before: int | None, after: int | None) -> float | None:
     return round(1.0 - after / before, 5)
 
 
+def _strength(match: tuple[RouteVersion, SimilarityResult]) -> tuple[bool, bool, float]:
+    """A duplicate first. One of a removed route counts too: it must not come back by itself."""
+
+    candidate, result = match
+    removed = candidate.source.route.lifecycle == RouteLifecycle.SOFT_DELETED
+    return result.duplicate, not removed, result.score
+
+
 def similar_versions_with_report(
     version: RouteVersion,
     *,
@@ -478,11 +484,10 @@ def similar_versions_with_report(
     unapproved_history = Q(source__route__current_approved_version__isnull=True)
     valid_versions = (
         RouteVersion.objects.filter(
-            Q(normalized_geometry__isnull=False) | Q(simplified_geometry__isnull=False),
+            normalized_geometry__isnull=False,
             technical_status=ProcessingStatus.VALID,
         )
         .exclude(source__route_id=version.route_id)
-        .exclude(source__route__lifecycle=RouteLifecycle.SOFT_DELETED)
         .exclude(pk=version.pk)
     )
     valid_count = valid_versions.count() if collect_telemetry else None
@@ -526,7 +531,7 @@ def similar_versions_with_report(
         for start in range(0, len(candidate_ids), batch_size):
             batch_count += 1
             batch_ids = candidate_ids[start : start + batch_size]
-            versions = RouteVersion.objects.filter(pk__in=batch_ids).select_related("source")
+            versions = RouteVersion.objects.filter(pk__in=batch_ids).select_related("source__route")
             by_id = {candidate.pk: candidate for candidate in versions}
             for candidate_id in batch_ids:
                 candidate = by_id.get(candidate_id)
@@ -541,7 +546,7 @@ def similar_versions_with_report(
                     matched_count += 1
                     output.append((candidate, result))
                     if result_limit is not None and result_limit > 0:
-                        output.sort(key=lambda item: item[1].score, reverse=True)
+                        output.sort(key=_strength, reverse=True)
                         del output[result_limit:]
         if len(candidate_rows) < page_size:
             break
@@ -570,7 +575,7 @@ def similar_versions_with_report(
         )
         for candidate, result in output
     ]
-    return sorted(output, key=lambda item: item[1].score, reverse=True), report
+    return sorted(output, key=_strength, reverse=True), report
 
 
 def similar_versions(

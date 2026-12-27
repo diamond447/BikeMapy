@@ -87,6 +87,17 @@ describe('production build configuration', () => {
     ).not.toThrow()
   })
 
+  it('needs no API with a static catalogue', () => {
+    const build = (VITE_STATIC_CATALOGUE_URL: string) => () =>
+      validateProductionBuildEnvironment({
+        VITE_STATIC_CATALOGUE_URL,
+        VITE_ENABLE_REPORTS: 'false',
+      })
+    expect(build('https://data.example.test/')).not.toThrow()
+    expect(build('https://data.example.test')).toThrow('VITE_STATIC_CATALOGUE_URL')
+    expect(build('http://data.example.test/')).toThrow('VITE_STATIC_CATALOGUE_URL')
+  })
+
   it('accepts public DNS hostname origins', () => {
     expect(validateApiOrigin('https://api.example.test')).toBe('https://api.example.test')
     expect(validateApiOrigin('https://api.example.invalid:8443')).toBe(

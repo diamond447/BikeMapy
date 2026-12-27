@@ -60,6 +60,8 @@ async function expectAccessible(page: Page) {
 test('home, detail, Czech UI, and reporting dialog remain accessible', async ({ page }) => {
   await installFixtures(page)
   await page.goto('/')
+  // MapLibre names its buttons once the map has started, which can be after the list shows.
+  await expect(page.locator('.map-canvas')).toHaveAttribute('data-map-ready', 'true')
   await expectAccessible(page)
   const zoomIn = page.getByRole('button', { name: /zoom in/i })
   const zoomOut = page.getByRole('button', { name: /zoom out/i })

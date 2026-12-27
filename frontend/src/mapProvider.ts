@@ -49,6 +49,8 @@ export const MAP_PROVIDER = {
   style: styleUrl || OSM_STANDARD_STYLE,
   /** Where the first map requests go, for a preconnect hint. */
   origin: styleUrl || OSM_TILE_ORIGIN,
+  /** Drawn over the base map; the map is complete without it. */
+  overlaySource: styleUrl ? undefined : 'cycling',
   attribution:
     import.meta.env.VITE_MAP_ATTRIBUTION?.trim() ||
     '<a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">© OpenStreetMap contributors</a> · <a href="https://cycling.waymarkedtrails.org/" target="_blank" rel="noreferrer">Waymarked Trails</a>',

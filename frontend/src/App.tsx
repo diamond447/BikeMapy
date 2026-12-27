@@ -2,10 +2,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 
 import { trackProductEvent } from './analytics'
+import { staticCatalogueUrl } from './api/client'
 import { normalizePublicSiteUrl, routeUrl } from './siteMetadata'
 import { reportsEnabled } from './buildConfig'
 import { useRouteList } from './discovery/useRouteList'
+import { useElsewhere } from './discovery/useElsewhere'
 import { useThreadGroups, type ThreadGroup } from './discovery/useThreadGroups'
+import { placeArea, type Place } from './discovery/places'
+import type { OpenThread } from './discovery/types'
 import { useViewport } from './discovery/useViewport'
 import { useSelectedRoute } from './discovery/useSelectedRoute'
 import { useReport } from './discovery/useReport'
@@ -30,9 +34,11 @@ import {
   categoriesEnabled,
   normalizeFilters,
   parseState,
+  stepsToResults,
   writeUrl,
 } from './discovery/state'
 import type { Filters, ViewState } from './discovery/types'
+import { routePageUrl } from './routePages'
 import { useRouteSnapshot } from './discovery/routeSnapshot'
 
 export { geometryBounds, geometryCoordinates } from './discovery/geometry'
@@ -42,6 +48,10 @@ const PUBLIC_SITE_URL = normalizePublicSiteUrl(import.meta.env.VITE_PUBLIC_SITE_
 const LANGUAGE_KEY = 'bikemapy:language'
 // Off in preview builds, which are read-only.
 const REPORTS_ENABLED = reportsEnabled(import.meta.env.VITE_ENABLE_REPORTS)
+
+/** From a route already open, the list is one entry further back; a shared link has none. */
+const nextSteps = (selectedId: string | null) =>
+  selectedId === null ? 1 : stepsToResults() && stepsToResults() + 1
 
 function initialLanguage(): Language {
   try {
@@ -82,9 +92,7 @@ function App() {
   const [filters, setFilters] = useState<Filters>(() => normalizeFilters(initial.filters))
   const [view, setView] = useState<ViewState>(initial.view)
   const [selectedId, setSelectedId] = useState<string | null>(initial.routeId)
-  const [openThread, setOpenThread] = useState<ThreadGroup['thread'] | null>(null)
-  const [metadataRetryToken, setMetadataRetryToken] = useState(0)
-  const [geometryRetryToken, setGeometryRetryToken] = useState(0)
+  const [openThread, setOpenThread] = useState<OpenThread | null>(initial.thread)
   const [overlap, setOverlap] = useState<string[]>([])
   const [profileCursor, setProfileCursor] = useState<number | null>(null)
   const isMobileViewport = typeof window !== 'undefined' && window.innerWidth <= 700
@@ -94,7 +102,11 @@ function App() {
     isMobileViewport ? (initial.routeId ? 'half' : 'collapsed') : 'full',
   )
   const [hoveredRouteId, setHoveredRouteId] = useState<string | null>(null)
-  const [mapReady, setMapReady] = useState(false)
+  const [mapLoaded, setMapLoaded] = useState(false)
+  // A shared link moves the map to its route first; until then nothing asks for the routes of
+  // the default view.
+  const [openingLink, setOpeningLink] = useState(initial.routeId !== null)
+  const mapReady = mapLoaded && !openingLink
   const [viewportOnly, setViewportOnly] = useState(initial.viewportOnly)
   const [retryToken, setRetryToken] = useState(0)
   const [mapRetry, setMapRetry] = useState(0)
@@ -110,6 +122,12 @@ function App() {
   const keyboardSelectionRef = useRef(false)
   const pendingDetailFocusRef = useRef(false)
   const pendingRouteListFocusRef = useRef<string | null>(null)
+  // How high the phone sheet was when the visitor opened a route.
+  const resultsSheetRef = useRef<SheetPosition>('half')
+  // Set while a close button goes back in the history to the list.
+  const closingRef = useRef<{ interaction: InteractionMode; keepMap: boolean } | null>(null)
+  // Someone else's link does not become this visitor's saved filters, until they change them.
+  const rememberFiltersRef = useRef(window.location.search === '')
   const {
     routes,
     count,
@@ -136,7 +154,16 @@ function App() {
     viewportOnly,
     retryToken,
     copy,
-    openThread === null,
+    openThread === null && !openingLink,
+  )
+  const elsewhere = useElsewhere(
+    filters,
+    view,
+    viewportOnly &&
+      openThread === null &&
+      !threadGroups.loading &&
+      !threadGroups.error &&
+      threadGroups.groups.length === 0,
   )
   const routeSnapshot = useRouteSnapshot()
   const viewport = useViewport(
@@ -148,12 +175,12 @@ function App() {
     copy,
     openThread?.id ?? null,
     routeSnapshot.snapshot !== null,
+    staticCatalogueUrl ? (routeSnapshot.snapshot?.featureIds ?? null) : null,
   )
   const selectedState = useSelectedRoute(
     selectedId,
+    // The same retry as the map's: when the server is back, one press loads everything.
     retryToken,
-    metadataRetryToken,
-    geometryRetryToken,
     copy,
   )
   const {
@@ -164,6 +191,9 @@ function App() {
     metadataLoading: selectedMetadataLoading,
     geometryLoading: selectedGeometryLoading,
   } = selectedState
+  useEffect(() => {
+    if (selected || selectedGeometryError || selectedId !== initial.routeId) setOpeningLink(false)
+  }, [initial.routeId, selected, selectedGeometryError, selectedId])
   const displayRoutes = useMemo(
     () =>
       openThread
@@ -178,6 +208,8 @@ function App() {
     () => (listedRoute ? { ...selectedRecord, ...listedRoute } : selectedRecord),
     [listedRoute, selectedRecord],
   )
+  // "Link copied" belongs to the route it was copied for.
+  useEffect(() => setShareState('idle'), [selectedId])
   const report = useReport(selectedRoute, copy, REPORTS_ENABLED)
   const mobileSelectionActive = Boolean(selectedId && window.innerWidth <= 700)
   const selectionVisible = Boolean(
@@ -191,7 +223,9 @@ function App() {
   const selectedIndex = overlap.indexOf(selectedId ?? '')
   // Without an open thread the list shows thread groups; a lone route stands in for its group.
   const permanentRouteUrl = selectedRoute
-    ? routeUrl(PUBLIC_SITE_URL, selectedRoute.id, selectedRoute.slug)
+    ? staticCatalogueUrl
+      ? routePageUrl(PUBLIC_SITE_URL, selectedRoute)
+      : routeUrl(PUBLIC_SITE_URL, selectedRoute.id, selectedRoute.slug)
     : ''
   const panelToggleLabel =
     window.innerWidth <= 700
@@ -246,6 +280,7 @@ function App() {
         keyboardSelectionRef.current = interaction === 'keyboard'
         pendingRouteListFocusRef.current = null
       }
+      if (id && !selectedId) resultsSheetRef.current = mobileSheetPosition
       setSelectedId(id)
       setOverlap(id ? [id] : [])
       if (window.innerWidth <= 700) {
@@ -263,9 +298,19 @@ function App() {
         // The detail shows in the side panel, so a hidden panel comes back.
         setPanelOpen(true)
       }
-      if (push) writeUrl(filters, view, id, 'push', viewportOnly)
+      if (push)
+        writeUrl(
+          filters,
+          view,
+          id,
+          'push',
+          viewportOnly,
+          null,
+          openThread,
+          id ? nextSteps(selectedId) : 0,
+        )
     },
-    [filters, view, viewportOnly],
+    [filters, mobileSheetPosition, openThread, selectedId, view, viewportOnly],
   )
 
   useEffect(() => {
@@ -288,9 +333,11 @@ function App() {
   const filtersRef = useRef(filters)
   const viewRef = useRef(view)
   const viewportOnlyRef = useRef(viewportOnly)
+  const openThreadRef = useRef(openThread)
   filtersRef.current = filters
   viewRef.current = view
   viewportOnlyRef.current = viewportOnly
+  openThreadRef.current = openThread
   const mapStage = useMapStage({
     mapNode,
     view,
@@ -312,6 +359,7 @@ function App() {
       originatingRouteRef.current = ids[0]
       keyboardSelectionRef.current = false
       pendingRouteListFocusRef.current = null
+      if (!selectedId) resultsSheetRef.current = mobileSheetPosition
       setOverlap(ids)
       setSelectedId(ids[0])
       if (window.innerWidth <= 700) {
@@ -321,17 +369,43 @@ function App() {
       } else {
         setPanelOpen(true)
       }
-      writeUrl(filtersRef.current, viewRef.current, ids[0], 'push', viewportOnlyRef.current)
+      writeUrl(
+        filtersRef.current,
+        viewRef.current,
+        ids[0],
+        'push',
+        viewportOnlyRef.current,
+        null,
+        openThreadRef.current,
+        nextSteps(selectedId),
+      )
     },
     onHover: setHoveredRouteId,
-    onReady: setMapReady,
+    onReady: setMapLoaded,
   })
   const { jumpTo, fitArea } = mapStage
+  // Opening and closing a thread are steps in the history: Back returns to the list, not
+  // away from the site.
   const openThreadGroup = (group: ThreadGroup) => {
     setOpenThread(group.thread)
+    writeUrl(filters, view, null, 'push', viewportOnly, null, group.thread, 1)
     if (group.bounds) fitArea(group.bounds as [number, number, number, number])
   }
-  const closeThread = () => setOpenThread(null)
+  const closeThread = () => {
+    if (stepsToResults()) window.history.back()
+    else {
+      setOpenThread(null)
+      writeUrl(filters, view, null, 'push', viewportOnly)
+    }
+  }
+  const showPlace = (place: Place) => {
+    // The map shows the town, so its name is no longer a text to look for in the titles.
+    setFilters((current) => ({ ...current, search: '' }))
+    setViewportOnly(true)
+    if (selectedId) selectRoute(null, false)
+    setOpenThread(null)
+    fitArea(placeArea(place))
+  }
 
   useEffect(() => {
     if (selectedId && window.innerWidth <= 700) {
@@ -340,27 +414,34 @@ function App() {
   }, [selectedId])
   useEffect(() => {
     try {
-      localStorage.setItem(
-        STORAGE_KEY,
-        JSON.stringify({ filters, routeId: selectedId, viewportOnly }),
-      )
+      if (rememberFiltersRef.current)
+        localStorage.setItem(STORAGE_KEY, JSON.stringify({ filters, viewportOnly }))
     } catch {
       /* private browsing */
     }
-    writeUrl(filters, view, selectedId, 'replace', viewportOnly, selectedRoute?.slug)
-  }, [filters, selectedRoute?.slug, selectedId, view, viewportOnly])
+    writeUrl(filters, view, selectedId, 'replace', viewportOnly, selectedRoute?.slug, openThread)
+  }, [filters, openThread, selectedRoute?.slug, selectedId, view, viewportOnly])
   useEffect(() => {
     const handlePopState = () => {
       const next = parseState()
+      const closing = closingRef.current
+      closingRef.current = null
       const returningToResults = !next.routeId && Boolean(selectedId)
       const focusInDetail = Boolean(
         detailNode.current && detailNode.current.contains(document.activeElement),
       )
       const restoreResultsFocus =
-        returningToResults && (keyboardSelectionRef.current || focusInDetail)
+        returningToResults &&
+        (closing
+          ? closing.interaction === 'keyboard'
+          : keyboardSelectionRef.current || focusInDetail)
       setFilters(normalizeFilters(next.filters))
-      setView(next.view)
+      if (!closing?.keepMap) {
+        setView(next.view)
+        jumpTo(next.view)
+      }
       setSelectedId(next.routeId)
+      setOpenThread(next.thread)
       setOverlap(next.routeId ? [next.routeId] : [])
       setViewportOnly(next.viewportOnly)
       pendingDetailFocusRef.current = false
@@ -369,21 +450,51 @@ function App() {
         : null
       originatingRouteRef.current = next.routeId
       keyboardSelectionRef.current = false
-      if (restoreResultsFocus && window.innerWidth <= 700) {
-        setPanelOpen(true)
-        setMobileSheetPosition('half')
+      if (returningToResults && window.innerWidth <= 700) {
+        const sheet = restoreResultsFocus
+          ? 'half'
+          : closing?.keepMap
+            ? 'collapsed'
+            : resultsSheetRef.current
+        setPanelOpen(sheet !== 'collapsed')
+        setMobileSheetPosition(sheet)
       }
-      jumpTo(next.view)
     }
     window.addEventListener('popstate', handlePopState)
     return () => window.removeEventListener('popstate', handlePopState)
   }, [jumpTo, selectedId])
-  const updateFilter = (key: keyof Filters, value: string) =>
+  // "Back to results" is the browser's Back: the list and the map as they were, and no closed
+  // route left in the history. The cross keeps the map where it is.
+  const closeRoute = (interaction: InteractionMode, keepMap: boolean) => {
+    const steps = stepsToResults()
+    if (!steps) {
+      selectRoute(null, true, interaction)
+      return
+    }
+    trackedRouteRef.current = null
+    closingRef.current = { interaction, keepMap }
+    window.history.go(-steps)
+  }
+  const updateFilter = (key: keyof Filters, value: string) => {
+    rememberFiltersRef.current = true
     setFilters((current) => ({ ...current, [key]: value }))
-  const resetFilters = () => setFilters(INITIAL_FILTERS)
+  }
+  const resetFilters = () => {
+    rememberFiltersRef.current = true
+    setFilters(INITIAL_FILTERS)
+  }
   const retry = () => setRetryToken((current) => current + 1)
   const copyPermanentLink = async () => {
     if (!permanentRouteUrl) return
+    // A phone offers the apps to send the link with; a computer copies it.
+    if (navigator.share && window.matchMedia?.('(pointer: coarse)').matches) {
+      try {
+        await navigator.share({ title: selectedRoute?.title, url: permanentRouteUrl })
+        return
+      } catch (error) {
+        if (error instanceof DOMException && error.name === 'AbortError') return
+      }
+    }
     try {
       await navigator.clipboard.writeText(permanentRouteUrl)
       setShareState('copied')
@@ -408,7 +519,7 @@ function App() {
     if (overlap.length < 2) return
     const nextIndex = (Math.max(0, selectedIndex) + direction + overlap.length) % overlap.length
     setSelectedId(overlap[nextIndex])
-    writeUrl(filters, view, overlap[nextIndex], 'push', viewportOnly)
+    writeUrl(filters, view, overlap[nextIndex], 'replace', viewportOnly, null, openThread)
   }
   const handlePanelToggle = () => {
     if (window.innerWidth <= 700) {
@@ -447,6 +558,7 @@ function App() {
         error={viewport.error}
         zoomedOut={viewport.zoomedOut}
         mapError={mapStage.mapError}
+        locationFailed={mapStage.locationFailed}
         mapMode={viewport.snapshotFilter ? 'routes' : viewport.data?.mode}
         routeCount={mapStage.snapshotRouteCount ?? viewport.data?.routes.length ?? 0}
         showRouteCount={!viewportOnly}
@@ -465,6 +577,7 @@ function App() {
             routes: displayRoutes,
             groups: openThread ? [] : threadGroups.groups,
             groupCount: threadGroups.groupCount,
+            elsewhere,
             openThread,
             count: openThread ? count : threadGroups.routeCount,
             next: openThread ? next : null,
@@ -493,6 +606,8 @@ function App() {
             onSelectRoute: (id, interaction) => selectRoute(id, true, interaction),
             onLoadMore: loadMore,
             onOpenThread: openThreadGroup,
+            onShowElsewhere: () => elsewhere && fitArea(elsewhere.bounds),
+            onShowPlace: showPlace,
             onCloseThread: closeThread,
             onToggleLanguage: toggleLanguage,
           }}
@@ -507,6 +622,7 @@ function App() {
             data={{
               categoriesEnabled: categoriesEnabledForBuild,
               selectedRoute,
+              selectedGone: selectedState.gone,
               selectedMetadataError,
               selectedGeometryError,
               selectedMetadataLoading,
@@ -520,13 +636,12 @@ function App() {
                 mobileSheetPosition === 'full' ? copy.collapseSheet : copy.expandSheet,
             }}
             actions={{
-              onBack: (interaction) => selectRoute(null, true, interaction),
+              onBack: (interaction) => closeRoute(interaction, false),
               onNextOverlap: nextOverlap,
-              onRetryMetadata: () => setMetadataRetryToken((current) => current + 1),
-              onRetryGeometry: () => setGeometryRetryToken((current) => current + 1),
+              onRetry: retry,
               onCopyLink: copyPermanentLink,
               onOpenReport: report.openForm,
-              onClose: (interaction) => selectRoute(null, true, interaction),
+              onClose: (interaction) => closeRoute(interaction, true),
               onToggleLanguage: toggleLanguage,
               onProfileHover: setProfileCursor,
               onSheetToggle: cycleSheet,

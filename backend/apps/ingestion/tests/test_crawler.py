@@ -8,6 +8,7 @@ from urllib.robotparser import RobotFileParser
 import httpx
 import pytest
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.db import connection, models
 from django.test import override_settings
 from django.test.utils import CaptureQueriesContext
@@ -17,12 +18,15 @@ from apps.catalogue.models import (
     ForumAuthor,
     ForumPost,
     ForumThread,
+    Route,
     RouteSource,
     SourceDenylistEntry,
 )
+from apps.catalogue.services import quarantine_route
 from apps.ingestion.cache import cleanup_expired_crawl_response_bodies
 from apps.ingestion.cache_policy import configured_body_retention_seconds
 from apps.ingestion.crawler import (
+    FORUM_TIMEZONE,
     BeautifulSoupBikeForumParser,
     CrawlBusy,
     CrawlError,
@@ -32,12 +36,15 @@ from apps.ingestion.crawler import (
     LxmlBikeForumParser,
     PageFetcher,
     PageKind,
+    ParsedPost,
     ParsedThread,
     RobotsDenied,
     SourceChecker,
     SourceCheckResult,
     _check_sources,
+    import_requested_threads,
     import_thread,
+    request_thread_import,
     run_crawl,
 )
 from apps.ingestion.models import (
@@ -166,6 +173,140 @@ def test_2026_incremental_crawl_does_not_walk_categories() -> None:
     )
     assert result["frontier_remaining"] is False
     assert not CrawlPageWork.objects.filter(url__contains="/kategorie/").exists()
+
+
+class ActivityForum(PageFetcher):
+    """Bike-Forum's "latest replies" listing: every thread, the most recently active first."""
+
+    ROOT = "https://www.bike-forum.cz/forum"
+    LISTING = f"{ROOT}/prehled/aktualni"
+
+    def __init__(self, active: dict[str, datetime], per_page: int = 5) -> None:
+        self.active = active
+        self.per_page = per_page
+        self.urls: list[str] = []
+
+    def fetch(self, url: str) -> FetchedPage:
+        self.urls.append(url)
+        if not url.startswith(self.LISTING):
+            slug = url.rsplit("/", 1)[1]
+            body = FORUM_2026["thread"].replace("comment100", f"comment-{slug}-")
+            return FetchedPage(url, body)
+        page = int(url.partition("?strana=")[2] or 1)
+        threads = sorted(self.active, key=lambda slug: self.active[slug], reverse=True)
+        rows = "".join(
+            f'<tr><td><a href="/forum/{slug}">{slug}</a></td>'
+            f'<td><a href="/forum/{slug}#comment1" class="last-post-link">'
+            f"{self._shown(self.active[slug])}</a></td></tr>"
+            for slug in threads[(page - 1) * self.per_page : page * self.per_page]
+        )
+        more = page * self.per_page < len(threads)
+        following = f'<a href="/forum/prehled/aktualni?strana={page + 1}">Další</a>' if more else ""
+        return FetchedPage(
+            url,
+            f"<html><body><h1>Nové reakce</h1><table>{rows}</table>"
+            f'<ul class="pagination"><li>{following}</li></ul></body></html>',
+        )
+
+    @staticmethod
+    def _shown(active_at: datetime) -> str:
+        local = active_at.astimezone(FORUM_TIMEZONE)
+        if local.date() == timezone.now().astimezone(FORUM_TIMEZONE).date():
+            return f'<span class="today">dnes</span> {local:%H:%M}'
+        return f"{local:%d.%m.%y %H:%M}"
+
+    def crawl(self, max_pages: int = 4) -> list[str]:
+        """One scheduled run; returns the addresses it asked for, without the forum's root."""
+
+        before = len(self.urls)
+        run_crawl(
+            start_url=self.LISTING,
+            max_pages=max_pages,
+            fetcher=self,
+            source_checker=NoopSourceChecker(),
+        )
+        return [url.removeprefix(f"{self.ROOT}/") for url in self.urls[before:]]
+
+
+@override_settings(BIKEFORUM_DNS_CHECK=False)
+def test_incremental_crawl_reaches_a_new_thread_instead_of_walking_the_whole_archive() -> None:
+    now = timezone.now()
+    # 100 old threads behind three recent ones: 21 listing pages.
+    forum = ActivityForum(
+        {f"stare-{index}": now - timedelta(days=100 + index) for index in range(100)}
+        | {f"nedavne-{index}": now - timedelta(days=1, hours=index) for index in range(3)}
+    )
+    forum.crawl()
+    forum.active["nove"] = now + timedelta(minutes=5)
+    later = [url for _ in range(5) for url in forum.crawl()]
+
+    assert "nove" in later
+    # Threads without a reply since the previous crawl are not fetched again.
+    assert not any(url.startswith(("stare-", "nedavne-")) for url in later)
+
+
+@override_settings(BIKEFORUM_DNS_CHECK=False)
+def test_incremental_crawl_follows_the_listing_as_far_as_the_previous_crawl_began() -> None:
+    now = timezone.now()
+    forum = ActivityForum({"stare": now - timedelta(days=100)})
+    forum.crawl()
+    # A busy day: two listing pages of new replies.
+    forum.active |= {f"nove-{index}": now + timedelta(minutes=5 + index) for index in range(7)}
+    seen = forum.crawl(max_pages=20)
+
+    assert {url for url in seen if url.startswith("nove-")} == {f"nove-{i}" for i in range(7)}
+    assert "prehled/aktualni?strana=2" in seen
+
+
+@override_settings(BIKEFORUM_DNS_CHECK=False)
+def test_incremental_crawl_follows_a_listing_page_of_todays_replies_only() -> None:
+    noon = datetime(2026, 12, 24, 12, 0, tzinfo=UTC)
+    with patch("apps.ingestion.crawler.timezone.now", return_value=noon):
+        forum = ActivityForum(
+            {f"dnes-{index}": noon - timedelta(minutes=index) for index in range(7)}
+        )
+        seen = forum.crawl(max_pages=20)
+
+    assert {url for url in seen if url.startswith("dnes-")} == {f"dnes-{i}" for i in range(7)}
+
+
+@override_settings(BIKEFORUM_DNS_CHECK=False)
+def test_thread_that_failed_for_good_gets_one_more_crawl() -> None:
+    now = timezone.now()
+    forum = ActivityForum({"stare": now - timedelta(days=100)})
+    forum.crawl()
+    forum.active |= {"vypadek": now, "smazane": now}
+    broken = {f"{forum.ROOT}/vypadek", f"{forum.ROOT}/smazane"}
+    fetch = forum.fetch
+
+    def failing(url: str) -> FetchedPage:
+        if url in broken:
+            forum.urls.append(url)
+            raise CrawlError("503")
+        return fetch(url)
+
+    with patch.object(forum, "fetch", failing):
+        assert "vypadek" in forum.crawl(max_pages=20)
+        # Nobody replied since, so the listing alone would not bring them back.
+        CrawlTask.objects.update(created_at=now + timedelta(days=1))
+        broken.remove(f"{forum.ROOT}/vypadek")
+        assert {"vypadek", "smazane"} <= set(forum.crawl(max_pages=20))
+        CrawlTask.objects.update(created_at=now + timedelta(days=1))
+        assert forum.crawl(max_pages=20) == ["prehled/aktualni"]
+
+
+@override_settings(BIKEFORUM_DNS_CHECK=False)
+def test_incremental_crawl_does_not_skip_what_a_failed_listing_never_showed() -> None:
+    now = timezone.now()
+    forum = ActivityForum({"stare": now - timedelta(days=100)})
+    forum.crawl()
+    CrawlTask.objects.update(created_at=now - timedelta(days=3))
+    down = FailingFetcher({}, {forum.LISTING})
+    for _ in range(3):  # uses up the listing's attempts
+        run_crawl(start_url=forum.LISTING, fetcher=down, source_checker=NoopSourceChecker())
+    forum.active["behem-vypadku"] = now - timedelta(days=1)
+
+    assert "behem-vypadku" in forum.crawl()
 
 
 def test_mtbiker_thread_page_maps_to_its_thread_and_reads_wrapped_mapy_links() -> None:
@@ -577,6 +718,7 @@ def test_index_page_enqueues_thread_frontier_without_importing_index_as_thread()
         max_pages=1,
         fetcher=fetcher,
         source_checker=NoopSourceChecker(),
+        kind=CrawlTask.Kind.BACKFILL,
         stream="index-frontier",
     )
     assert result["threads"] == 0
@@ -646,6 +788,36 @@ def test_exhausted_frontier_is_not_resumed_or_reset() -> None:
     assert second_work.attempts == 1
     first_work.refresh_from_db()
     assert first_work.status == CrawlPageStatus.EXHAUSTED
+
+
+@override_settings(
+    BIKEFORUM_ALLOWED_ORIGINS=["https://bikeforum.example"],
+    BIKEFORUM_DNS_CHECK=False,
+    BIKEFORUM_PAGE_ATTEMPTS=2,
+)
+def test_crawl_starts_over_after_its_last_page_fails_for_good() -> None:
+    """A deleted thread at the end of the frontier must not become every later start."""
+
+    gone = "https://bikeforum.example/t/42?page=2"
+    fetcher = FailingFetcher({THREAD_URL: FIXTURE.read_text()}, {gone})
+
+    def crawl(max_pages: int = 10) -> dict[str, object]:
+        return run_crawl(
+            start_url=THREAD_URL,
+            max_pages=max_pages,
+            fetcher=fetcher,
+            source_checker=NoopSourceChecker(),
+        )
+
+    crawl(max_pages=2)
+    # One attempt is left, so the next run still retries the page instead of starting over.
+    assert CrawlCheckpoint.objects.get(stream="incremental").next_url == gone
+    crawl()
+    assert fetcher.urls == [THREAD_URL, gone, gone]
+    assert CrawlCheckpoint.objects.get(stream="incremental").next_url == ""
+
+    crawl(max_pages=1)
+    assert fetcher.urls[-1] == THREAD_URL
 
 
 @override_settings(
@@ -1419,3 +1591,84 @@ def test_long_planned_route_links_are_stored_and_overlong_ones_skipped() -> None
     }
     assert result.errors == ["Mapy link longer than 2000 characters"]
     assert ForumThread.objects.count() == ForumPost.objects.count() == 1
+
+
+def test_page_with_a_quarantined_route_is_crawled_again_without_an_error() -> None:
+    source_url = "https://mapy.com/s/quarantined"
+
+    def page(number: int) -> ParsedThread:
+        return ParsedThread(
+            url=f"https://forum.example/t{number}",
+            title="Ride",
+            page_kind=PageKind.THREAD,
+            posts=(
+                ParsedPost(url=f"https://forum.example/t{number}#1", source_urls=(source_url,)),
+            ),
+        )
+
+    import_thread(page(1))
+    route = Route.objects.get()
+    quarantine_route(route, reason="High-confidence spatial duplicate; awaiting moderation.")
+    assert import_thread(page(1)).errors == []
+    # Another post with the same link is recorded, also while the route is not public.
+    assert import_thread(page(2)).errors == []
+    assert RouteSource.objects.get().posts.count() == 2
+    assert Route.objects.count() == 1
+
+
+BIKE_FORUM_URL = "https://www.bike-forum.cz/forum/kudy-na-vsetinsko-1"
+
+
+@override_settings(BIKEFORUM_DNS_CHECK=False, BIKEFORUM_CHECK_SOURCES=False)
+def test_requested_thread_is_imported_whole_and_alone() -> None:
+    # The page links its category, which a backfill would walk.
+    task = request_thread_import(f" {BIKE_FORUM_URL}#comment3328643 ")
+    assert request_thread_import(BIKE_FORUM_URL) == task
+    fetcher = FakeFetcher({BIKE_FORUM_URL: FORUM_2026["thread"]})
+    with (
+        patch("apps.ingestion.crawler.HttpxPageFetcher", return_value=fetcher),
+        patch("apps.ingestion.crawler.dispatch_sources", return_value={"queued": 0}),
+    ):
+        assert import_requested_threads() == {"imported": 1, "with_errors": 0}
+        assert import_requested_threads() == {"imported": 0, "with_errors": 0}
+        task.refresh_from_db()
+        assert task.status == CrawlTaskStatus.COMPLETED
+        assert list(task.frontier.values_list("url", flat=True)) == [BIKE_FORUM_URL]
+        assert RouteSource.objects.exists()
+        # Asking again reads the thread again, for its new posts.
+        assert request_thread_import(BIKE_FORUM_URL) != task
+        assert import_requested_threads() == {"imported": 1, "with_errors": 0}
+
+
+@override_settings(BIKEFORUM_DNS_CHECK=False, BIKEFORUM_CHECK_SOURCES=False, BIKEFORUM_MAX_PAGES=1)
+def test_requested_thread_with_a_broken_link_continues_on_the_next_run() -> None:
+    task = request_thread_import(f"{MTBIKER_URL}/page-3")
+    assert task.start_url == MTBIKER_URL
+    fetcher = FakeFetcher({MTBIKER_URL: MTBIKER_THREAD, f"{MTBIKER_URL}/page-2": MTBIKER_THREAD})
+    with (
+        patch("apps.ingestion.crawler.HttpxPageFetcher", return_value=fetcher),
+        patch("apps.ingestion.crawler._check_sources", return_value=["HTTP 404"]),
+        patch("apps.ingestion.crawler.dispatch_sources", return_value={"queued": 0}),
+        override_settings(BIKEFORUM_CHECK_SOURCES=True),
+    ):
+        assert import_requested_threads() == {"imported": 0, "with_errors": 1}
+        first = task.frontier.filter(status=CrawlPageStatus.SUCCEEDED).count()
+        import_requested_threads()
+    assert first == 1
+    assert task.frontier.exclude(status=CrawlPageStatus.QUEUED).count() == 2
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "",
+        "https://example.com/forum/x",
+        "https://www.bike-forum.cz/forum/kategorie/cestovani",
+        "https://mapy.com/s/abc",
+        "http://[",
+    ],
+)
+def test_only_a_forum_thread_can_be_requested(url: str) -> None:
+    with pytest.raises(ValidationError):
+        request_thread_import(url)
+    assert not CrawlTask.objects.exists()

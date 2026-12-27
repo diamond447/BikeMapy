@@ -1,11 +1,13 @@
-"""The owner's pipeline overview and its one action: retry a group of failed imports."""
+"""The owner's pipeline overview, adding a forum thread and retrying failed imports."""
 
 from django.contrib import messages
+from django.core.exceptions import ValidationError
 from django.http import HttpRequest, HttpResponse, HttpResponseRedirect
 from django.template.response import TemplateResponse
 from django.urls import reverse
 from django.views.decorators.http import require_POST
 
+from .crawler import request_thread_import
 from .dispatch import queue_manual_retry
 from .pipeline import overview, sources_in_group
 
@@ -19,6 +21,19 @@ def pipeline_view(request: HttpRequest) -> HttpResponse:
         "overview": overview(),
     }
     return TemplateResponse(request, "admin/pipeline.html", context)
+
+
+@require_POST
+def add_thread_view(request: HttpRequest) -> HttpResponse:
+    try:
+        task = request_thread_import(request.POST.get("url", ""))
+    except ValidationError as exc:
+        messages.error(request, exc.messages[0])
+    else:
+        messages.success(
+            request, f"Queued {task.start_url}. The next maintenance run imports its routes."
+        )
+    return HttpResponseRedirect(reverse("owner_admin:pipeline"))
 
 
 @require_POST

@@ -12,6 +12,8 @@ export type SelectedRouteCopy = {
 export type SelectedRouteState = {
   geometry: SpatialRoute | null
   record: RouteRecord | null
+  /** The API does not know the route: removed, merged or a broken link. */
+  gone: boolean
   metadataError: string | null
   geometryError: string | null
   metadataLoading: boolean
@@ -21,8 +23,6 @@ export type SelectedRouteState = {
 export function useSelectedRoute(
   selectedId: string | null,
   retryToken: number,
-  metadataRetryToken: number,
-  geometryRetryToken: number,
   copy: SelectedRouteCopy,
 ): SelectedRouteState {
   const [geometry, setGeometry] = useState<SpatialRoute | null>(null)
@@ -30,6 +30,7 @@ export function useSelectedRoute(
   const [loaded, setLoaded] = useState<{ id: string; record: RouteRecord } | null>(null)
   const [metadataError, setMetadataError] = useState<string | null>(null)
   const [geometryError, setGeometryError] = useState<string | null>(null)
+  const [goneId, setGoneId] = useState<string | null>(null)
   const [metadataLoading, setMetadataLoading] = useState(false)
   const [geometryLoading, setGeometryLoading] = useState(false)
 
@@ -57,8 +58,9 @@ export function useSelectedRoute(
     setMetadataError(null)
     apiClient
       .GET('/api/v1/routes/{route_id}/', { params: { path: { route_id: selectedId } } })
-      .then(({ data, error }) => {
+      .then(({ data, error, response }) => {
         if (!active) return
+        setGoneId(response?.status === 404 ? selectedId : null)
         if (error || !data) setMetadataError(copy.detailsUnavailable)
         else {
           setLoaded({ id: selectedId, record: data })
@@ -75,7 +77,7 @@ export function useSelectedRoute(
     return () => {
       active = false
     }
-  }, [copy.detailsUnavailable, metadataRetryToken, retryToken, selectedId])
+  }, [copy.detailsUnavailable, retryToken, selectedId])
 
   useEffect(() => {
     if (!selectedId) return
@@ -106,11 +108,13 @@ export function useSelectedRoute(
     return () => {
       active = false
     }
-  }, [copy.geometryUnavailable, geometryRetryToken, retryToken, selectedId])
+  }, [copy.geometryUnavailable, retryToken, selectedId])
 
   return {
-    geometry,
+    // Until the new line loads, the previous route's must not show under this one's title.
+    geometry: geometry && geometry.id === selectedId ? geometry : null,
     record: loaded && loaded.id === selectedId ? loaded.record : null,
+    gone: goneId !== null && goneId === selectedId,
     metadataError,
     geometryError,
     metadataLoading,

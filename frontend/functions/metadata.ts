@@ -4,6 +4,8 @@ export type PublicRoute = {
   id: string
   slug: string
   title: string
+  distanceM?: number
+  ascentM?: number
 }
 
 /** Keep metadata requests short enough that an edge request cannot hang. */
@@ -76,6 +78,21 @@ function removeMetadata(html: string): string {
     .replace(/<link\b[^>]*rel=["']canonical["'][^>]*>\s*/gi, '')
 }
 
+const czechNumber = (value: number, digits: number) =>
+  new Intl.NumberFormat('cs-CZ', {
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  }).format(value)
+
+/** What a shared link says under its title: the numbers a rider picks a route by. */
+function routeDescription({ distanceM, ascentM }: PublicRoute): string {
+  const metrics = [
+    distanceM === undefined ? '' : `${czechNumber(distanceM / 1000, 1)} km`,
+    ascentM === undefined ? '' : `stoupání ${czechNumber(ascentM, 0)} m`,
+  ].filter(Boolean)
+  return [...metrics, 'Trasa na kole s mapou, výškovým profilem a GPX ke stažení.'].join(' · ')
+}
+
 /** Inject route metadata into the Vite document while preserving the SPA shell. */
 export function renderRouteDocument(
   html: string,
@@ -83,7 +100,7 @@ export function renderRouteDocument(
   publicOrigin: string,
 ): string {
   const title = `${route.title} · BikeMapy`
-  const description = `${route.title}. Discover this cycling route and its source in BikeMapy.`
+  const description = routeDescription(route)
   const canonical = routeUrl(publicOrigin, route.id, route.slug)
   const tags = [
     `<title>${escapeHtml(title)}</title>`,
@@ -117,7 +134,20 @@ export function parsePublicRoute(value: unknown, expectedId: string): PublicRout
   ) {
     return null
   }
-  return { id: route.id, slug: route.slug, title: route.title.trim() }
+  // The API sends decimals as strings, and null for a metric it does not know.
+  const metric = (field: unknown) => {
+    const number = typeof field === 'string' && field !== '' ? Number(field) : NaN
+    return Number.isFinite(number) ? number : undefined
+  }
+  const distanceM = metric(route.distance_m)
+  const ascentM = metric(route.ascent_m)
+  return {
+    id: route.id,
+    slug: route.slug,
+    title: route.title.trim(),
+    ...(distanceM === undefined ? {} : { distanceM }),
+    ...(ascentM === undefined ? {} : { ascentM }),
+  }
 }
 
 export async function fetchPublicRoute(
@@ -125,12 +155,13 @@ export async function fetchPublicRoute(
   origin: string,
   routeId: string,
   timeoutMs = API_TIMEOUT_MS,
-): Promise<PublicRoute | null> {
+): Promise<PublicRoute | 'gone' | null> {
   return withAbortDeadline(async (signal) => {
     const response = await fetcher(routeApiUrl(origin, routeId), {
       headers: { Accept: 'application/json' },
       signal,
     })
+    if (response.status === 404) return 'gone'
     if (!response.ok) return null
     return parsePublicRoute(await response.json(), routeId)
   }, timeoutMs)

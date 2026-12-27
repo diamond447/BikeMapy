@@ -7,6 +7,7 @@ names pointed at stub servers. Needs the nginx binary; CI installs it in the
 
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import shutil
@@ -30,7 +31,7 @@ VIEWPORT = "/api/v1/routes/viewport/?west=14&south=49&east=15&north=50&zoom=10"
 ROUTE_ID = "0b9f3a52-6c1e-4c3e-9a8e-2f1d4c5b6a7e"
 GPX_KEY = "gpx/0b/route.gpx"
 SNAPSHOT_VERSION = "0123456789abcdef"
-SNAPSHOT_TILES = bytes(range(256)) * 4
+SNAPSHOT_TILES = bytes(range(256)) * 8
 
 pytestmark = [
     pytest.mark.nginx,
@@ -251,6 +252,18 @@ def test_queries_the_api_rs_parser_refuses_go_to_django(nginx: int, query: bytes
     assert (status, json.loads(body)["from"]) == (200, "django")
 
 
+def test_json_is_compressed_and_map_tiles_are_not(nginx: int) -> None:
+    gzipped = {"Accept-Encoding": "gzip"}
+    path = f"/api/v1/routes/by-slug/{'a' * 2000}/"
+    status, body, headers = _raw(nginx, path, headers=gzipped)
+    assert (status, headers["Content-Encoding"]) == (200, "gzip")
+    assert json.loads(gzip.decompress(body))["path"] == path
+    status, body, headers = _raw(
+        nginx, f"/snapshot/v/{SNAPSHOT_VERSION}/routes.pmtiles", headers=gzipped
+    )
+    assert (status, body, headers["Content-Encoding"]) == (200, SNAPSHOT_TILES, None)
+
+
 def test_head_requests_go_to_api_rs(nginx: int) -> None:
     request = urllib.request.Request(f"http://127.0.0.1:{nginx}/api/v1/routes/", method="HEAD")
     with urllib.request.urlopen(request, timeout=5) as response:
@@ -333,6 +346,8 @@ def test_gpx_downloads_are_handed_to_the_internal_location(nginx: int) -> None:
     assert headers["Content-Disposition"] == 'attachment; filename="route.gpx"'
     assert headers["X-Content-Type-Options"] == "nosniff"
     assert "X-Accel-Redirect" not in headers
+    # The web fetches the file from its own origin.
+    assert headers["Access-Control-Allow-Origin"] == "*"
     # The internal location itself is not reachable from outside.
     assert _raw(nginx, f"/_protected_gpx/{GPX_KEY}")[0] == 404
 

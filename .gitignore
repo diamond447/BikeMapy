@@ -28,6 +28,7 @@ htmlcov/
 staticfiles/
 storage/
 /snapshot/
+/publish/
 launch-evidence/
 openapi.yaml
 api-rs/target/

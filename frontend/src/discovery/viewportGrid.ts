@@ -27,6 +27,24 @@ function tileLatitude(y: number, scale: number) {
   return (Math.atan(Math.sinh(Math.PI * (1 - (2 * y) / scale))) * 180) / Math.PI
 }
 
+/** What a map of this size in pixels shows around a point: MapLibre's bounds, without the map. */
+export function boundsAround(
+  { longitude, latitude, zoom }: { longitude: number; latitude: number; zoom: number },
+  width: number,
+  height: number,
+): Bounds {
+  const world = 512 * 2 ** zoom
+  const radians = (latitude * Math.PI) / 180
+  const y = ((1 - Math.asinh(Math.tan(radians)) / Math.PI) / 2) * world
+  const halfWidth = ((width / 2) * 360) / world
+  return [
+    longitude - halfWidth,
+    tileLatitude(y + height / 2, world),
+    longitude + halfWidth,
+    tileLatitude(y - height / 2, world),
+  ]
+}
+
 /** True when the view is wider or taller than the API serves (zoomed out too far). */
 export function isZoomedOutTooFar(bounds: Bounds | null | undefined): boolean {
   if (!bounds) return false

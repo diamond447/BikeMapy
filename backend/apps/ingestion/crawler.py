@@ -106,6 +106,8 @@ class ParsedThread:
     thread_urls: tuple[str, ...] = ()
     # Further listing pages to walk, such as the forum's category pages.
     listing_urls: tuple[str, ...] = ()
+    # When each listed thread was last replied to, where the listing says so.
+    thread_activity: tuple[tuple[str, datetime], ...] = ()
     # mtbiker.cz posts whose collapsed replies are fetched separately.
     reply_urls: tuple[str, ...] = ()
     page_kind: PageKind = PageKind.THREAD
@@ -380,13 +382,13 @@ def _posted_at(value: str) -> datetime | None:
         try:
             parsed = parsedate_to_datetime(value)
         except (TypeError, ValueError, IndexError):
-            try:
-                # Bike-Forum shows "23.8.2017 12:30" in Czech local time.
-                return datetime.strptime(value.strip(), "%d.%m.%Y %H:%M").replace(
-                    tzinfo=FORUM_TIMEZONE
-                )
-            except ValueError:
-                return None
+            # Bike-Forum shows Czech local time: "23.8.2017 12:30", in listings "23.8.17 12:30".
+            for pattern in ("%d.%m.%Y %H:%M", "%d.%m.%y %H:%M"):
+                try:
+                    return datetime.strptime(value.strip(), pattern).replace(tzinfo=FORUM_TIMEZONE)
+                except ValueError:
+                    continue
+            return None
     return timezone.make_aware(parsed) if timezone.is_naive(parsed) else parsed
 
 
@@ -496,6 +498,13 @@ class BeautifulSoupBikeForumParser(BikeForumParser):
             and urlparse(link).path.rstrip("/") != current_path
             and _is_thread_url(link)
         )
+        # The listing writes today's replies as "dnes 17:35".
+        today = f"{timezone.now().astimezone(FORUM_TIMEZONE):%d.%m.%Y}"
+        thread_activity = tuple(
+            (_absolute(url, str(anchor.get("href", ""))).split("#", 1)[0], active_at)
+            for anchor in soup.select("a.last-post-link[href*='/forum/']")
+            if (active_at := _posted_at(_text(anchor).replace("dnes", today))) is not None
+        )
         listing_links = tuple(
             link
             for link in (
@@ -516,6 +525,7 @@ class BeautifulSoupBikeForumParser(BikeForumParser):
             next_url=next_url,
             thread_urls=tuple(dict.fromkeys(thread_links)),
             listing_urls=tuple(dict.fromkeys(listing_links)),
+            thread_activity=thread_activity,
             page_kind=(
                 PageKind.THREAD if posts or thread_node or _is_thread_url(url) else PageKind.LISTING
             ),
@@ -1276,6 +1286,116 @@ def _enqueue(task: CrawlTask, urls: list[str]) -> None:
         CrawlPageWork.objects.get_or_create(task=task, url=url)
 
 
+# How far back the first incremental crawl of a stream looks.
+INCREMENTAL_FIRST_WINDOW = timedelta(days=14)
+
+
+def _incremental_since(task: CrawlTask) -> datetime:
+    """When the previous incremental crawl read the listing; older activity it has seen."""
+
+    previous = (
+        CrawlTask.objects.filter(
+            stream=task.stream,
+            pk__lt=task.pk,
+            frontier__url=task.start_url,
+            frontier__status=CrawlPageStatus.SUCCEEDED,
+        )
+        .order_by("-pk")
+        .first()
+    )
+    if previous is None:
+        return task.created_at - INCREMENTAL_FIRST_WINDOW
+    # The listing shows whole minutes, and its clock is not ours.
+    return previous.created_at - timedelta(minutes=10)
+
+
+def _failed_in_previous_crawl(task: CrawlTask) -> list[str]:
+    """Pages that used up their attempts in the previous crawl, for one more crawl.
+
+    A short outage can cost a page all its attempts, and its thread is not listed as changed
+    again. A page that failed in an earlier crawl too is gone for good.
+    """
+
+    earlier = CrawlTask.objects.filter(stream=task.stream, pk__lt=task.pk).order_by("-pk")
+    failed = CrawlPageWork.objects.filter(status=CrawlPageStatus.EXHAUSTED)
+    return list(
+        failed.filter(task=earlier.first())
+        .exclude(url__in=failed.filter(task__in=earlier[1:]).values("url"))
+        .order_by("pk")
+        .values_list("url", flat=True)
+    )
+
+
+def _incremental_listing_urls(parsed: ParsedThread, since: datetime) -> list[str]:
+    """Threads of the activity listing with new replies, and its next page while it has any.
+
+    The listing holds the whole forum, the latest reply first. Following it to the end would
+    take years of daily runs, and only then would a new thread on its first page be noticed.
+    """
+
+    activity = dict(parsed.thread_activity)
+    urls = [url for url in parsed.thread_urls if url not in activity or activity[url] >= since]
+    if parsed.next_url and any(active_at >= since for active_at in activity.values()):
+        urls.append(parsed.next_url)
+    return urls
+
+
+def request_thread_import(url: str) -> CrawlTask:
+    """Queue one forum thread for import: all its pages and nothing it links to.
+
+    ``import_requested_threads`` reads it; asking again reads the thread again.
+    """
+
+    url = url.strip().split("#", 1)[0]
+    if url.startswith("https://bike-forum.cz/"):
+        url = url.replace("https://", "https://www.", 1)
+    if _is_mtbiker(url):
+        url = _mtbiker_thread_url(url)
+    try:
+        _configured_origin(url)
+    except CrawlError as exc:
+        raise ValidationError("The address is not on Bike-Forum or mtbiker.cz.") from exc
+    if not _is_thread_url(url):
+        raise ValidationError("The address is not a forum thread.")
+    stream = f"thread:{hashlib.sha256(url.encode()).hexdigest()[:16]}"
+    waiting = CrawlTask.objects.filter(stream=stream, status=CrawlTaskStatus.PENDING).first()
+    return waiting or CrawlTask.objects.create(
+        kind=CrawlTask.Kind.THREAD, stream=stream, start_url=url
+    )
+
+
+def import_requested_threads(*, limit: int = 20) -> dict[str, int]:
+    """Read the threads the owner asked for; a stopped one continues where it was."""
+
+    waiting = (
+        CrawlTask.objects.filter(kind=CrawlTask.Kind.THREAD)
+        .filter(
+            models.Q(status=CrawlTaskStatus.PENDING)
+            | models.Q(status=CrawlTaskStatus.RUNNING, lease_until__lt=timezone.now())
+            # More pages than one run reads. One dead Mapy link already makes it "failed".
+            | models.Q(
+                status__in=[CrawlTaskStatus.PAUSED, CrawlTaskStatus.FAILED],
+                frontier__status=CrawlPageStatus.QUEUED,
+            )
+        )
+        .distinct()
+    )
+    done = failed = 0
+    for task in waiting.order_by("pk")[:limit]:
+        result = run_crawl(
+            start_url=task.start_url,
+            max_pages=int(getattr(settings, "BIKEFORUM_MAX_PAGES", 100)),
+            kind=task.kind,
+            stream=task.stream,
+            task_id=task.pk,
+        )
+        if result["errors"]:
+            failed += 1
+        else:
+            done += 1
+    return {"imported": done, "with_errors": failed}
+
+
 def _claim_page(
     task: CrawlTask, *, lease_until: datetime, max_attempts: int
 ) -> CrawlPageWork | None:
@@ -1473,6 +1593,8 @@ def run_crawl(
         checkpoint.lease_until = now + timedelta(seconds=lease_seconds)
         checkpoint.save(update_fields=["lease_token", "lease_until", "updated_at"])
         _enqueue(task, [checkpoint.next_url or start_url])
+        if task.attempts == 1 and task.kind == CrawlTask.Kind.INCREMENTAL:
+            _enqueue(task, _failed_in_previous_crawl(task))
     own_fetcher = fetcher is None
     own_checker = source_checker is None
     fetcher = fetcher or HttpxPageFetcher()
@@ -1539,18 +1661,24 @@ def run_crawl(
                         ]
                     )
                     task = CrawlTask.objects.select_for_update().get(pk=task.pk)
-                    # Only a backfill walks the categories; the incremental crawl stays on
-                    # its listing (recently active threads) and that listing's pages.
-                    discovered = (
-                        list(parsed.thread_urls)
-                        + (
-                            list(parsed.listing_urls)
-                            if task.kind == CrawlTask.Kind.BACKFILL
-                            else []
-                        )
-                        + ([parsed.next_url] if parsed.next_url else [])
-                        + list(parsed.reply_urls)
-                    )
+                    # Only a backfill walks the categories and whole listings; the incremental
+                    # crawl takes what changed since the previous one.
+                    if task.kind == CrawlTask.Kind.THREAD:
+                        discovered = [
+                            *([parsed.next_url] if parsed.next_url else []),
+                            *parsed.reply_urls,
+                        ]
+                    elif (
+                        task.kind == CrawlTask.Kind.BACKFILL or parsed.page_kind == PageKind.THREAD
+                    ):
+                        discovered = [
+                            *parsed.thread_urls,
+                            *(parsed.listing_urls if task.kind == CrawlTask.Kind.BACKFILL else ()),
+                            *([parsed.next_url] if parsed.next_url else []),
+                            *parsed.reply_urls,
+                        ]
+                    else:
+                        discovered = _incremental_listing_urls(parsed, _incremental_since(task))
                     _enqueue(task, discovered)
                     next_work = (
                         CrawlPageWork.objects.filter(task=task, status=CrawlPageStatus.QUEUED)
@@ -1634,6 +1762,14 @@ def run_crawl(
         )
         checkpoint.lease_until, checkpoint.lease_token = None, ""
         checkpoint.save(update_fields=["lease_until", "lease_token", "updated_at"])
+        retryable = CrawlPageWork.objects.filter(
+            task=task, status=CrawlPageStatus.FAILED, attempts__lt=max_attempts
+        ).exists()
+        if not remaining and not retryable and checkpoint.next_url:
+            # Only a page that failed for good is left. The next run starts a new task from
+            # this address, so keeping it would crawl nothing but that page from now on.
+            checkpoint.next_url = ""
+            checkpoint.save(update_fields=["next_url", "updated_at"])
         if remaining and not checkpoint.next_url:
             pending = (
                 CrawlPageWork.objects.filter(task=task, status=CrawlPageStatus.QUEUED)

@@ -23,7 +23,8 @@ while IFS= read -r name; do
   rm -f "$temporary"
   cleanup_temporary() { rm -f "$temporary"; }
   trap cleanup_temporary EXIT INT TERM
-  ssh "${SSH_KEY_ARGS[@]}" "$BACKUP_SSH_TARGET" "cat $BACKUP_REMOTE_DIR/$name" |
+  # -n: without it this ssh reads the rest of the file list and only one file is pulled.
+  ssh -n "${SSH_KEY_ARGS[@]}" "$BACKUP_SSH_TARGET" "cat $BACKUP_REMOTE_DIR/$name" |
     age -r "$BACKUP_AGE_RECIPIENT" -o "$temporary"
   mv -f "$temporary" "$LAPTOP_BACKUP_DIR/${name}.age"
   trap - EXIT INT TERM

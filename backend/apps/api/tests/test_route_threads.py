@@ -30,7 +30,6 @@ def published_route(
         checksum=name,
         storage_key=f"gpx/{name}.gpx",
         normalized_geometry=line,
-        simplified_geometry=line,
         distance_m=Decimal(distance_m),
         ascent_m=Decimal("100"),
         technical_status=ProcessingStatus.VALID,

@@ -58,6 +58,27 @@ def test_owner_follows_crawl_progress_read_only() -> None:
         assert not model_admin.has_delete_permission(request)
 
 
+@override_settings(GITHUB_OWNER_IDS=frozenset({"12345"}))
+def test_owner_adds_a_forum_thread() -> None:
+    user = owner()
+    client = Client()
+    client.force_login(user)
+    oauth_session(client, user)
+    url = "https://www.bike-forum.cz/forum/kudy-na-vsetinsko-1"
+
+    response = client.post("/admin/pipeline/add-thread/", {"url": url}, follow=True)
+    assert "Queued" in response.content.decode()
+    assert url in response.content.decode()
+    task = CrawlTask.objects.get()
+    assert (task.kind, task.status, task.start_url) == ("thread", "pending", url)
+
+    response = client.post(
+        "/admin/pipeline/add-thread/", {"url": "https://mapy.com/s/abc"}, follow=True
+    )
+    assert "not on Bike-Forum" in response.content.decode()
+    assert CrawlTask.objects.count() == 1
+
+
 def test_non_owner_cannot_see_crawl_progress() -> None:
     client = Client()
     client.force_login(owner("99999"))

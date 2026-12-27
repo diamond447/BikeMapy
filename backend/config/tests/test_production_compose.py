@@ -174,16 +174,6 @@ def test_launch_rehearsal_runtime_env_disables_debug(tmp_path: Path) -> None:
     assert values["BIKEFORUM_ALLOWED_ORIGINS"] == "http://localhost:1"
 
 
-def test_launch_rehearsal_runtime_env_points_the_crawler_at_the_synthetic_forum(
-    tmp_path: Path,
-) -> None:
-    env_file = tmp_path / "runtime.env"
-    runtime_env(env_file, "bikemapy-rehearsal:test", forum_port=43123)
-
-    values = dict(line.split("=", 1) for line in env_file.read_text().splitlines())
-    assert values["BIKEFORUM_ALLOWED_ORIGINS"] == "http://host.docker.internal:43123"
-
-
 @pytest.mark.parametrize(
     ("flag", "lean", "api_rs", "routes"),
     [
@@ -418,6 +408,8 @@ def test_the_route_snapshot_volume_is_written_by_django_and_read_by_nginx() -> N
         assert "route_snapshot:/app/snapshot" in services[name]["volumes"], name
     assert "route_snapshot:/app/snapshot:ro" in services["proxy"]["volumes"]
     assert "alias /app/snapshot/" in (root / "deploy" / "nginx.conf").read_text()
+    # The admin's "Publish now" and deploy/publish-static-catalogue.sh meet in this one.
+    assert "../publish:/app/publish" in services["backend"]["volumes"]
 
 
 @pytest.mark.parametrize(

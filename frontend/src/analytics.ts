@@ -24,6 +24,8 @@ export function setupCloudflareWebAnalytics(documentRef: Document = document): v
  * given, counts the event for that route too; nothing about the visitor is sent.
  */
 export function trackProductEvent(event: ProductEvent, routeId?: string): void {
+  // The static catalogue comes without the API that counts these.
+  if (import.meta.env.VITE_STATIC_CATALOGUE_URL?.trim()) return
   try {
     if (typeof navigator.sendBeacon !== 'function') return
     const body = new URLSearchParams({ event })

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import time
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 from django.conf import settings
@@ -73,31 +74,40 @@ def _increment(key: str, timeout: int, backend: BaseCache) -> int:
     if backend.add(key, 1, timeout=timeout):
         return 1
     try:
-        return int(backend.incr(key))
+        count = int(backend.incr(key))
     except ValueError:
         backend.set(key, 1, timeout=timeout)
         return 1
+    # The database cache of lean mode has no increment of its own: Django's writes the
+    # value back with the default timeout, and the window would end after five minutes.
+    backend.touch(key, timeout=timeout)
+    return count
 
 
 def check_rate_limits(
     ip_address: str, *, cache_backend: BaseCache | None = None
 ) -> RateLimitResult:
-    """Atomically count one attempt in separate hourly and daily windows."""
+    """Count one attempt in the current hour and the current day (UTC).
+
+    Atomic on Redis; in lean mode two attempts at the same moment may count as one.
+    """
 
     identifier = rate_limit_identifier(ip_address)
     hourly_limit = max(1, int(getattr(settings, "REPORT_RATE_LIMIT_HOURLY", 3)))
     daily_limit = max(1, int(getattr(settings, "REPORT_RATE_LIMIT_DAILY", 10)))
     backend = cache_backend or cache
+    now = int(time.time())
+    hour_left, day_left = 3600 - now % 3600, 86400 - now % 86400
     try:
-        hour_count = _increment(f"reports:rate:v1:{identifier}:hour", 3600, backend)
-        day_count = _increment(f"reports:rate:v1:{identifier}:day", 86400, backend)
+        hour_count = _increment(f"reports:rate:v1:{identifier}:hour", hour_left, backend)
+        day_count = _increment(f"reports:rate:v1:{identifier}:day", day_left, backend)
     except Exception as exc:
         # Fail closed when Redis is unavailable.
         raise RateLimited(300) from exc
     if hour_count > hourly_limit:
-        return RateLimitResult(False, 3600)
+        return RateLimitResult(False, hour_left)
     if day_count > daily_limit:
-        return RateLimitResult(False, 86400)
+        return RateLimitResult(False, day_left)
     return RateLimitResult(True)
 
 
@@ -128,10 +138,26 @@ def submit_report(
     limits = check_rate_limits(client_ip(request))
     if not limits.allowed:
         raise RateLimited(limits.retry_after)
+    return store_report(route, reason=reason, message=message, contact_email=contact_email)
+
+
+@transaction.atomic
+def store_report(
+    route: Route,
+    *,
+    reason: str,
+    message: str,
+    contact_email: str = "",
+    submitted_at: datetime | None = None,
+) -> Report:
+    """Put a report whose sender was already checked into the review queue."""
+
     # Lock the route so two identical reports cannot both pass the duplicate check.
     route = Route.objects.select_for_update().get(pk=route.pk)
     fingerprint = report_fingerprint(route, reason, message)
-    since = timezone.now() - timedelta(
+    # A collected report may be older than the window by the time it is stored.
+    submitted_at = submitted_at or timezone.now()
+    since = submitted_at - timedelta(
         seconds=max(1, int(getattr(settings, "REPORT_DUPLICATE_WINDOW", 86400)))
     )
     if Report.objects.filter(
@@ -144,6 +170,7 @@ def submit_report(
         message=message,
         contact_email=contact_email,
         duplicate_fingerprint=fingerprint,
+        submitted_at=submitted_at,
     )
     ReportAudit.objects.create(
         report=report,

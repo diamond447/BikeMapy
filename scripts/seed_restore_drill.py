@@ -102,9 +102,6 @@ def main() -> None:
             normalized_geometry=GEOSGeometry(
                 "LINESTRING (16.5700 49.1700, 16.5800 49.1750)", srid=4326
             ),
-            simplified_geometry=GEOSGeometry(
-                "LINESTRING (16.5700 49.1700, 16.5800 49.1750)", srid=4326
-            ),
             distance_m="1100.00",
             ascent_m="30.00",
             descent_m="10.00",
@@ -118,9 +115,6 @@ def main() -> None:
             checksum=checksum,
             original_gpx_storage_key=storage_key,
             normalized_geometry=GEOSGeometry(
-                "LINESTRING (16.6000 49.1900, 16.6200 49.2000)", srid=4326
-            ),
-            simplified_geometry=GEOSGeometry(
                 "LINESTRING (16.6000 49.1900, 16.6200 49.2000)", srid=4326
             ),
             distance_m="2400.00",

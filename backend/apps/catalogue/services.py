@@ -6,7 +6,7 @@ import json
 import logging
 import uuid
 from dataclasses import dataclass, replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from django.core.exceptions import ValidationError
@@ -37,6 +37,10 @@ from .models import (
 )
 
 logger = logging.getLogger(__name__)
+
+# A quarantine is often undone, so its GPX files wait this long before they are deleted.
+# A removal deletes them right away.
+QUARANTINE_PAYLOAD_GRACE = timedelta(days=7)
 
 
 def _route_state(route: Route) -> dict[str, Any]:
@@ -149,13 +153,9 @@ class TitleContext:
     """Thread context used to derive a stable public title."""
 
     thread_title: str
-    start_locality: str | None = None
-    end_locality: str | None = None
-    loop: bool = False
     author: str | None = None
     post_date: date | datetime | None = None
     route_id: uuid.UUID | str | None = None
-    disambiguate: bool = False
 
 
 def _date_text(value: date | datetime) -> str:
@@ -163,7 +163,7 @@ def _date_text(value: date | datetime) -> str:
 
 
 def generate_route_title(context: TitleContext | None = None, **kwargs: Any) -> str:
-    """Generate a title using geographic, author/date, then ID fallbacks."""
+    """Generate a title from the thread and the post's author and date, else the route ID."""
 
     if context is None:
         context = TitleContext(**kwargs)
@@ -172,31 +172,12 @@ def generate_route_title(context: TitleContext | None = None, **kwargs: Any) -> 
     thread = context.thread_title.strip()
     if not thread:
         raise ValidationError("A thread title is required to generate a route title.")
-    start = (context.start_locality or "").strip()
-    end = (context.end_locality or "").strip()
-    if context.loop and start:
-        title = f"{thread} — Loop from {start}"
-        return _add_route_disambiguator(title, context)
-    if start and end:
-        title = f"{thread} — {start} → {end}"
-        return _add_route_disambiguator(title, context)
-    if start:
-        title = f"{thread} — From {start}"
-        return _add_route_disambiguator(title, context)
     if context.author and context.post_date:
-        title = f"{thread} — {context.author.strip()} · {_date_text(context.post_date)}"
-        return _add_route_disambiguator(title, context)
+        return f"{thread} — {context.author.strip()} · {_date_text(context.post_date)}"
     if context.route_id is None:
         raise ValidationError("A stable route_id is required when title context is incomplete.")
     short_id = str(context.route_id).replace("-", "")[:8]
     return f"{thread} — Route {short_id}"
-
-
-def _add_route_disambiguator(title: str, context: TitleContext) -> str:
-    if context.disambiguate and context.route_id is not None:
-        short_id = str(context.route_id).replace("-", "")[:8]
-        return f"{title} — Route {short_id}"
-    return title
 
 
 def _prepare_geometry(value: Any) -> Any:
@@ -228,9 +209,7 @@ def apply_generated_title(route: Route, context: TitleContext, *, source_title: 
     route.generated_title = generate_route_title(context)
     if not route.admin_title_override:
         route.display_title = route.generated_title
-        if context.start_locality and (context.loop or context.end_locality):
-            route.title_provenance = TitleProvenance.GEOGRAPHIC
-        elif context.author and context.post_date:
+        if context.author and context.post_date:
             route.title_provenance = TitleProvenance.AUTHOR_DATE
         else:
             route.title_provenance = TitleProvenance.ROUTE_ID
@@ -454,10 +433,17 @@ def remove_route_category(
 def register_source(
     *, route: Route, post: ForumPost, mapy_url: str, source_title: str = ""
 ) -> tuple[RouteSource, bool]:
-    """Create or reuse a source relationship, preserving processing state."""
+    """Create or reuse a source relationship, preserving processing state.
+
+    A quarantined route gets no new source, but posts citing a source it already
+    has are still recorded: a duplicate's posts show under the route it merged into.
+    """
 
     route = Route.objects.select_for_update().get(pk=route.pk)
-    if route.lifecycle != RouteLifecycle.PUBLISHED:
+    if route.lifecycle != RouteLifecycle.PUBLISHED and not (
+        route.lifecycle == RouteLifecycle.QUARANTINED
+        and route.sources.filter(mapy_url=mapy_url).exists()
+    ):
         raise ValidationError("Sources cannot be added to a quarantined or removed route.")
     if SourceDenylistEntry.objects.filter(source_url=mapy_url, active=True).exists():
         raise SourceDeniedError("This source URL is on the active denylist.")
@@ -481,7 +467,6 @@ def record_route_version(
     checksum: str,
     storage_key: str = "",
     normalized_geometry: Any = None,
-    simplified_geometry: Any = None,
     distance_m: Any = None,
     ascent_m: Any = None,
     descent_m: Any = None,
@@ -520,7 +505,6 @@ def record_route_version(
         checksum=checksum,
         original_gpx_storage_key=storage_key,
         normalized_geometry=_prepare_geometry(normalized_geometry),
-        simplified_geometry=_prepare_geometry(simplified_geometry),
         distance_m=distance_m,
         ascent_m=ascent_m,
         descent_m=descent_m,
@@ -668,8 +652,8 @@ def quarantine_route(
     route.lifecycle = RouteLifecycle.QUARANTINED
     route.quarantine_reason = reason
     route.save(update_fields=["lifecycle", "quarantine_reason", "updated_at"])
-    request_ids = _enqueue_payload_deletions(route, reason="Payload removed during quarantine.")
-    _schedule_payload_deletions(request_ids)
+    # Not dispatched: the periodic retry deletes the files once QUARANTINE_PAYLOAD_GRACE is over.
+    _enqueue_payload_deletions(route, reason="Payload removed during quarantine.")
     ModerationDecision.objects.create(
         route=route,
         action=ModerationDecision.Action.QUARANTINE,
@@ -760,6 +744,13 @@ def restore_route(
             "updated_at",
         ]
     )
+    # A deletion that has not removed the file is called off, so the route returns with its GPX.
+    for request in PayloadDeletionRequest.objects.filter(
+        Q(attempts=0) | Q(status=PayloadDeletionRequest.Status.FAILED),
+        version__in=route.versions.all(),
+    ):
+        if default_storage.exists(request.storage_key_snapshot):
+            request.delete()
     now = timezone.now()
     if was_soft_deleted:
         SourceDenylistEntry.objects.filter(route_source__route=route, active=True).update(
@@ -861,6 +852,8 @@ def keep_both_routes(
             deactivated_at=timezone.now(),
             deactivated_reason=reason,
         )
+        for kept, other in ((first, second), (second, first)):
+            _return_carried_sources(kept, other, reason=reason)
         from .spatial import schedule_viewport_filter_cache_invalidation
 
         schedule_viewport_filter_cache_invalidation()
@@ -901,6 +894,25 @@ def keep_both_routes(
     return relationship
 
 
+def _moved_to(route_id: Any) -> str:
+    return f"Moved to route {route_id} with the route it was merged into."
+
+
+def _return_carried_sources(route_id: Any, other_id: Any, *, reason: str) -> None:
+    """Give a separated route back the sources it took into the merge."""
+
+    links = RouteSourceMerge.objects.filter(
+        canonical_route_id=route_id, active=False, deactivated_reason=_moved_to(other_id)
+    )
+    link_ids = list(links.values_list("pk", flat=True))
+    RouteSourceMerge.objects.filter(
+        canonical_route_id=other_id, active=True, source__in=links.values("source_id")
+    ).update(active=False, deactivated_at=timezone.now(), deactivated_reason=reason)
+    RouteSourceMerge.objects.filter(pk__in=link_ids).update(
+        active=True, deactivated_at=None, deactivated_reason=""
+    )
+
+
 @transaction.atomic
 def merge_route_sources(
     canonical_route: Route,
@@ -924,8 +936,20 @@ def merge_route_sources(
     relationship_before = _relationship_state(
         SimilarityRelationship.objects.filter(route_a_id=first, route_b_id=second).first()
     )
+    # Sources merged into the duplicate earlier go along, or their posts would vanish with it.
+    carried = RouteSourceMerge.objects.filter(canonical_route_id=duplicate_route.pk, active=True)
+    carried_ids = list(carried.values_list("source_id", flat=True))
+    carried.update(
+        active=False,
+        deactivated_at=timezone.now(),
+        deactivated_reason=_moved_to(canonical_route.pk),
+    )
     links: list[RouteSourceMerge] = []
-    for source in RouteSource.objects.filter(route_id=duplicate_route.pk).order_by("pk"):
+    for source in (
+        RouteSource.objects.filter(Q(route_id=duplicate_route.pk) | Q(pk__in=carried_ids))
+        .exclude(route_id=canonical_route.pk)
+        .order_by("pk")
+    ):
         existing = RouteSourceMerge.objects.filter(
             canonical_route_id=canonical_route.pk, source_id=source.pk
         ).first()
@@ -1008,6 +1032,41 @@ def merge_route_sources(
         actor=actor,
     )
     return links
+
+
+@transaction.atomic
+def merge_imported_duplicate(version: RouteVersion, matched_route_id: Any) -> Route | None:
+    """Show a newly imported duplicate's posts under the public route it repeats.
+
+    Returns that route, or ``None`` when a person has to decide: the match is not
+    public, goes the other way (a climb is not a descent), or is a merged duplicate
+    whose own canonical route differs too much. ``keep_both_routes`` undoes the merge.
+    """
+
+    from .deduplication import compare_versions
+
+    link = RouteSourceMerge.objects.filter(source__route_id=matched_route_id, active=True).first()
+    canonical = (
+        Route.objects.select_related("current_approved_version")
+        .filter(pk=link.canonical_route_id if link else matched_route_id)
+        .first()
+    )
+    if (
+        canonical is None
+        or canonical.pk == version.route_id
+        or canonical.lifecycle != RouteLifecycle.PUBLISHED
+        or canonical.current_approved_version is None
+    ):
+        return None
+    result = compare_versions(version, canonical.current_approved_version)
+    if not result.duplicate or result.reversed_direction:
+        return None
+    merge_route_sources(
+        canonical,
+        version.source.route,
+        reason="The imported track is the same as this route's (high-confidence match).",
+    )
+    return canonical
 
 
 @transaction.atomic
@@ -1198,11 +1257,22 @@ def process_payload_deletion(
 
 
 def retry_payload_deletions(*, limit: int | None = None) -> list[PayloadDeletionRequest]:
-    """Retry pending and failed payload deletions in request order."""
+    """Run due and failed payload deletions in request order."""
 
-    requests = PayloadDeletionRequest.objects.filter(
-        status__in=[PayloadDeletionRequest.Status.PENDING, PayloadDeletionRequest.Status.FAILED]
-    ).order_by("requested_at", "pk")
+    requests = (
+        PayloadDeletionRequest.objects.filter(
+            status__in=[
+                PayloadDeletionRequest.Status.PENDING,
+                PayloadDeletionRequest.Status.FAILED,
+            ]
+        )
+        .exclude(
+            attempts=0,
+            version__source__route__lifecycle=RouteLifecycle.QUARANTINED,
+            requested_at__gt=timezone.now() - QUARANTINE_PAYLOAD_GRACE,
+        )
+        .order_by("requested_at", "pk")
+    )
     if limit is not None:
         requests = requests[:limit]
     return [process_payload_deletion(request) for request in requests]

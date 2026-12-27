@@ -16,6 +16,7 @@ from django.core.exceptions import ValidationError
 from django.core.files.storage import default_storage
 from django.db import connection
 from django.db.models import (
+    BooleanField,
     Exists,
     F,
     FloatField,
@@ -27,6 +28,7 @@ from django.db.models import (
     Subquery,
     Value,
 )
+from django.db.models.functions import Coalesce, Concat
 from django.http import FileResponse, HttpResponse
 from django.shortcuts import get_object_or_404
 from drf_spectacular.types import OpenApiTypes
@@ -127,7 +129,7 @@ def primary_thread_id() -> Subquery:
     )
 
 
-# Bounding box columns of a route's simplified line, for a thread group's extent.
+# Bounding box columns of a route's line, for a thread group's extent.
 _EXTENT_FUNCTIONS = (
     ("_xmin", "ST_XMin"),
     ("_ymin", "ST_YMin"),
@@ -181,7 +183,7 @@ def with_nearness(queryset: QuerySet[Route], point: tuple[float, float]) -> Quer
 
     return queryset.annotate(
         _near=Func(
-            F("current_approved_version__simplified_geometry"),
+            F("current_approved_version__normalized_geometry"),
             Value(Point(*point, srid=4326), output_field=GeometryField(srid=4326)),
             function="ST_Distance",
             output_field=FloatField(),
@@ -300,6 +302,24 @@ def _merged_routes_with_posts(post_filter: Q) -> QuerySet[RouteSourceMerge, Any]
     ).values("canonical_route_id")
 
 
+def _contains_words(search: str, *fields: str) -> Func:
+    """Every word of ``search`` begins a word of the fields, case and accents aside.
+
+    Finds "sumava" and the half-typed "šumav", which whole-word search misses
+    (the SQL function comes from migration 0011).
+    """
+
+    text: list[Any] = []
+    for field in fields:
+        text += [Coalesce(F(field), Value("")), Value(" ")]
+    return Func(
+        Concat(*text),
+        Value(search),
+        function="catalogue_contains_words",
+        output_field=BooleanField(),
+    )
+
+
 def _decimal(value: str, name: str) -> Decimal:
     try:
         result = Decimal(value)
@@ -317,10 +337,17 @@ def _int(value: str, name: str) -> int:
         raise ParseError(f"{name} must be an integer") from None
 
 
+# The cost grows with every word: a few thousand characters took nine seconds, and a
+# handful of such requests held every worker. api-rs has the same limit (filters.rs).
+MAX_SEARCH_CHARS = 200
+
+
 def filter_routes(queryset: QuerySet[Route], params: Any) -> QuerySet[Route]:
     """Apply the documented deterministic route filters."""
 
     search = params.get("search", "").strip()
+    if len(search) > MAX_SEARCH_CHARS:
+        raise ParseError(f"search must have at most {MAX_SEARCH_CHARS} characters")
     if search:
         if connection.vendor == "postgresql":
             vector = (
@@ -338,10 +365,15 @@ def filter_routes(queryset: QuerySet[Route], params: Any) -> QuerySet[Route]:
                 Q(_text=query)
                 | Q(title__trigram_similar=search)
                 | Q(locality__trigram_similar=search)
+                | Q(_contains_words(search, "title", "locality"))
             )
             matching_authors = ForumAuthor.objects.annotate(
                 _text=SearchVector("username", config="simple")
-            ).filter(Q(_text=query) | Q(username__trigram_similar=search))
+            ).filter(
+                Q(_text=query)
+                | Q(username__trigram_similar=search)
+                | Q(_contains_words(search, "username"))
+            )
             queryset = queryset.annotate(
                 _search_vector=vector,
                 _search_rank=SearchRank(F("_search_vector"), query),
@@ -349,6 +381,7 @@ def filter_routes(queryset: QuerySet[Route], params: Any) -> QuerySet[Route]:
                 Q(_search_vector=query)
                 | Q(display_title__trigram_similar=search)
                 | Q(generated_title__trigram_similar=search)
+                | Q(_contains_words(search, "display_title", "generated_title", "thread_title"))
                 | Q(pk__in=_routes_with_posts(Q(thread__in=matching_threads)))
                 | Q(pk__in=_routes_with_posts(Q(author__in=matching_authors)))
                 | Q(pk__in=_merged_routes_with_posts(Q(thread__in=matching_threads)))
@@ -425,11 +458,7 @@ def filter_routes(queryset: QuerySet[Route], params: Any) -> QuerySet[Route]:
 
         viewport = Polygon.from_bbox((west, south, east, north))
         queryset = queryset.filter(
-            Q(current_approved_version__normalized_geometry__intersects=viewport)
-            | Q(
-                current_approved_version__normalized_geometry__isnull=True,
-                current_approved_version__simplified_geometry__intersects=viewport,
-            )
+            current_approved_version__normalized_geometry__intersects=viewport
         )
     return queryset
 
@@ -480,7 +509,7 @@ class RouteThreadListView(APIView):
         routes = filter_routes(public_route_queryset(), params).order_by("pk")
         fields = ["pk", "updated_at", "current_approved_version__distance_m"]
         if postgres:
-            geometry = "current_approved_version__simplified_geometry"
+            geometry = "current_approved_version__normalized_geometry"
             routes = routes.annotate(
                 **{
                     name: Func(F(geometry), function=function, output_field=FloatField())

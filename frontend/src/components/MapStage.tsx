@@ -13,6 +13,7 @@ export type MapStageProps = {
   /** Zoomed out further than the route data is served for. */
   zoomedOut?: boolean
   mapError: string | null
+  locationFailed: boolean
   mapMode: 'heatmap' | 'routes' | undefined
   routeCount: number
   /** False when the list already counts the routes in view. */
@@ -30,6 +31,7 @@ export function MapStage({
   error,
   zoomedOut = false,
   mapError,
+  locationFailed,
   mapMode,
   routeCount,
   showRouteCount,
@@ -45,14 +47,13 @@ export function MapStage({
         aria-label={copy.interactiveMap}
         data-hovered-route={hoveredRouteId ?? undefined}
       />
-      <div className="map-vignette" aria-hidden="true" />
       <div className="map-status" role="status">
         {zoomedOut && !mapError
           ? copy.mapZoomedOut
           : loading
             ? copy.mapLoading
             : error
-              ? error
+              ? null
               : Object.values(filters).some(Boolean) && mapMode === 'heatmap'
                 ? copy.filteredDensity
                 : mapMode === 'heatmap'
@@ -62,22 +63,19 @@ export function MapStage({
                     : null}
       </div>
       <div className="map-empty">
+        {locationFailed && <strong role="alert">{copy.locationUnavailable}</strong>}
         {zoomedOut && !mapError ? (
           <strong>{copy.mapZoomedOut}</strong>
         ) : (
           (mapError || error) && (
             <>
-              <strong>{mapError ?? copy.mapPaused}</strong>
+              <strong>{mapError ?? error}</strong>
               <button type="button" onClick={mapError ? onRetryMap : onRetryData}>
                 {mapError ? copy.retryMap : copy.tryAgain}
               </button>
             </>
           )
         )}
-      </div>
-      <div className="map-legend">
-        <span className="legend-line" /> {copy.selected} <span className="legend-muted" />{' '}
-        {copy.nearby}
       </div>
     </section>
   )

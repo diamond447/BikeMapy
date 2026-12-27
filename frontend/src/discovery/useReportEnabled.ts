@@ -1,7 +1,13 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 
+import { fetchWithTimeout } from '../api/timeout'
 import type { Route } from './types'
 import type { Copy } from '../i18n/types'
+
+// Without an API the site itself takes the report (functions/api/v1/routes).
+const reportOrigin = import.meta.env.VITE_STATIC_CATALOGUE_URL?.trim()
+  ? ''
+  : (import.meta.env.VITE_API_URL ?? 'http://localhost:8000')
 
 type TurnstileApi = {
   render: (
@@ -10,6 +16,7 @@ type TurnstileApi = {
       sitekey: string
       callback: (token: string) => void
       'expired-callback'?: () => void
+      'error-callback'?: () => void
     },
   ) => string
   reset: (widgetId?: string) => void
@@ -32,7 +39,10 @@ export type ReportController = {
   outcome: 'idle' | 'sending' | 'error'
   error: string | null
   configured: boolean
+  /** The security check did not load, so a report cannot be sent. */
+  blocked: boolean
   messageNode: React.RefObject<HTMLTextAreaElement | null>
+  thanksNode: React.RefObject<HTMLParagraphElement | null>
   dialogNode: React.RefObject<HTMLElement | null>
   turnstileNode: React.RefObject<HTMLDivElement | null>
   submitNode: React.RefObject<HTMLButtonElement | null>
@@ -63,7 +73,10 @@ export function useReportEnabled(
   const [honeypot, setHoneypot] = useState('')
   const [outcome, setOutcome] = useState<'idle' | 'sending' | 'error'>('idle')
   const [error, setError] = useState<string | null>(null)
+  const [blocked, setBlocked] = useState(false)
   const messageNode = useRef<HTMLTextAreaElement>(null)
+  const draftRoute = useRef<string | undefined>(undefined)
+  const thanksNode = useRef<HTMLParagraphElement>(null)
   const triggerNode = useRef<HTMLButtonElement>(null)
   const dialogNode = useRef<HTMLElement>(null)
   const submitNode = useRef<HTMLButtonElement>(null)
@@ -98,26 +111,34 @@ export function useReportEnabled(
     const siteKey = import.meta.env.VITE_TURNSTILE_SITE_KEY
     if (!siteKey) return
     let disposed = false
+    const fail = () => {
+      if (!disposed) setBlocked(true)
+    }
     const render = () => {
       if (!disposed && turnstileNode.current && window.turnstile) {
         turnstileWidget.current = window.turnstile.render(turnstileNode.current, {
           sitekey: siteKey,
-          callback: setToken,
+          callback: (value) => {
+            setBlocked(false)
+            setToken(value)
+          },
           'expired-callback': resetVerification,
+          'error-callback': fail,
         })
       }
     }
     if (window.turnstile) render()
     else {
-      const script =
-        document.querySelector<HTMLScriptElement>('script[data-turnstile]') ??
-        document.createElement('script')
+      // A script that failed to load stays failed: opening the form again tries a new one.
+      const script = document.createElement('script')
+      document.querySelector('script[data-turnstile]')?.remove()
       script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'
       script.async = true
       script.defer = true
       script.dataset.turnstile = 'true'
       script.addEventListener('load', render)
-      if (!script.parentNode) document.head.appendChild(script)
+      script.addEventListener('error', fail)
+      document.head.appendChild(script)
     }
     return () => {
       disposed = true
@@ -131,6 +152,11 @@ export function useReportEnabled(
     if (!target || !target.isConnected || !dialogNode.current?.contains(target)) return
     target.focus()
   }, [outcome])
+
+  // The form is gone after sending, and the focus with it.
+  useEffect(() => {
+    if (sent) thanksNode.current?.focus()
+  }, [sent])
 
   useEffect(() => {
     if (!open) return
@@ -175,13 +201,18 @@ export function useReportEnabled(
 
   const openForm = () => {
     setSent(false)
+    setBlocked(false)
     setOutcome('idle')
     setError(null)
-    setReason('incorrect_route')
-    setMessage('')
-    setEmail('')
     setToken('')
     setHoneypot('')
+    // A form closed by mistake comes back as it was, unless it was sent.
+    if (sent || draftRoute.current !== route?.id) {
+      setReason('incorrect_route')
+      setMessage('')
+      setEmail('')
+    }
+    draftRoute.current = route?.id
     setOpen(true)
   }
 
@@ -201,12 +232,12 @@ export function useReportEnabled(
     try {
       if (!token) {
         resetVerification()
-        setError(copy.reportVerification)
+        setError(blocked ? copy.reportBlocked : copy.reportVerification)
         setOutcome('error')
         return
       }
-      const response = await fetch(
-        `${import.meta.env.VITE_API_URL ?? 'http://localhost:8000'}/api/v1/routes/${route.id}/reports/`,
+      const response = await fetchWithTimeout(
+        `${reportOrigin}/api/v1/routes/${route.id}/reports/`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -270,7 +301,9 @@ export function useReportEnabled(
     outcome,
     error,
     configured,
+    blocked,
     messageNode,
+    thanksNode,
     dialogNode,
     turnstileNode,
     submitNode,

@@ -49,13 +49,13 @@ fn build_query(request: &Request) -> QueryBuilder<'_, Postgres> {
         "WITH routes AS (\
          SELECT r.id, (extract(epoch FROM r.updated_at) * 1000000)::bigint AS updated, \
                 (v.distance_m * 100)::bigint AS distance_cents, \
-                ST_XMin(v.simplified_geometry) AS xmin, ST_YMin(v.simplified_geometry) AS ymin, \
-                ST_XMax(v.simplified_geometry) AS xmax, ST_YMax(v.simplified_geometry) AS ymax, ",
+                ST_XMin(v.normalized_geometry) AS xmin, ST_YMin(v.normalized_geometry) AS ymin, \
+                ST_XMax(v.normalized_geometry) AS xmax, ST_YMax(v.normalized_geometry) AS ymax, ",
     );
     match request.near {
         // `with_nearness`: planar distance in degrees, enough to order by.
         Some((longitude, latitude)) => {
-            sql.push("ST_Distance(v.simplified_geometry, ST_SetSRID(ST_MakePoint(")
+            sql.push("ST_Distance(v.normalized_geometry, ST_SetSRID(ST_MakePoint(")
                 .push_bind(longitude)
                 .push(", ")
                 .push_bind(latitude)

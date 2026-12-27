@@ -1,7 +1,8 @@
+import { fetchWithTimeout } from '../api/timeout'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ExpressionSpecification } from 'maplibre-gl'
 
-import { apiBaseUrl } from '../api/client'
+import { apiBaseUrl, staticCatalogueUrl } from '../api/client'
 import type { Filters } from './types'
 
 /**
@@ -54,8 +55,14 @@ export function snapshotEnabled(value: string | undefined = import.meta.env.VITE
   return value?.trim().toLowerCase() !== 'false'
 }
 
-export function snapshotPointerUrl(base: string = apiBaseUrl) {
-  return new URL('/snapshot/current.json', base).toString()
+export function snapshotPointerUrl(
+  base: string = apiBaseUrl,
+  catalogue: string | null = staticCatalogueUrl,
+) {
+  // With the static catalogue the tiles lie next to it, and there is no API to ask.
+  return catalogue
+    ? new URL('snapshot/current.json', catalogue).toString()
+    : new URL('/snapshot/current.json', base).toString()
 }
 
 /** A file of this version, refusing paths that leave the snapshot directory. */
@@ -75,7 +82,7 @@ export async function loadRouteSnapshot(
   pointer: string = snapshotPointerUrl(),
   known: RouteSnapshot | null = null,
 ): Promise<RouteSnapshot> {
-  const response = await fetch(pointer, { signal })
+  const response = await fetchWithTimeout(pointer, { signal })
   if (!response.ok) throw new Error(`snapshot pointer: ${response.status}`)
   const current = (await response.json()) as Record<string, unknown>
   const version = current.version
@@ -83,9 +90,12 @@ export async function loadRouteSnapshot(
     throw new Error('unexpected snapshot version')
   if (known?.version === version) return known
   const tilesUrl = versionFile(pointer, version, current.tiles, 'routes.pmtiles')
-  const idsResponse = await fetch(versionFile(pointer, version, current.ids, 'ids.json'), {
-    signal,
-  })
+  const idsResponse = await fetchWithTimeout(
+    versionFile(pointer, version, current.ids, 'ids.json'),
+    {
+      signal,
+    },
+  )
   if (!idsResponse.ok) throw new Error(`snapshot ids: ${idsResponse.status}`)
   const ids = (await idsResponse.json()) as unknown
   if (!Array.isArray(ids) || !ids.every((id) => typeof id === 'string'))

@@ -10,6 +10,34 @@
     </tr>
   </table>
 </div>
+{% if publication %}
+<div class="module" id="publication">
+  <table>
+    <caption>Published catalogue</caption>
+    <tr>
+      <th scope="row">Last change online</th>
+      <td>
+        {% if publication.published_at %}{{ publication.published_at|date:"Y-m-d H:i" }}, {{ publication.routes }} routes and {{ publication.gpx }} GPX files{% else %}never{% endif %}
+      </td>
+    </tr>
+    <tr>
+      <th scope="row">Last run</th>
+      <td>
+        {{ publication.finished_at|date:"Y-m-d H:i"|default:"–" }}, {{ publication.state }}
+        {% if publication.failed %}<p class="errornote">{{ publication.message }}</p>{% endif %}
+      </td>
+    </tr>
+    <tr>
+      <th scope="row">Changes go online every 15 minutes on their own</th>
+      <td>
+        <form method="post" action="{% url 'owner_admin:publish' %}">{% csrf_token %}
+          <input type="submit" value="Publish now">
+        </form>
+      </td>
+    </tr>
+  </table>
+</div>
+{% endif %}
 <div class="module" id="deployment-mode">
   <table>
     <caption>Deployment</caption>
